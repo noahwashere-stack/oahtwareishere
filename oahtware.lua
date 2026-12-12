@@ -1,3 +1,218 @@
+--=============================================================================
+-- Oahtware capability guard
+--
+-- Runs before anything else. Every capability this script needs is probed once
+-- and, when it is missing, replaced with a local equivalent: the menu still
+-- builds on a locked-down executor. Nothing here reads a shared executor table,
+-- and nothing in this build can patch a Roblox closure - the debug helpers that
+-- closure patching needs are replaced with inert versions below.
+--=============================================================================
+local _OahtwareShared = (function()
+	local ok, globals = pcall(function() return _G end)
+	if ok and type(globals) == "table" then return globals end
+	return {}
+end)()
+
+-- log sink: everything this script prints or warns is kept, so the on-screen
+-- developer console can show it (no chat, no keyboard, no desktop console)
+local _OahtwareLog = { lines = {}, limit = 400, listeners = {}, busy = false }
+
+local function _OahtwareJoin(...)
+	local parts = {}
+	local count = select("#", ...)
+	for index = 1, count do
+		parts[index] = tostring((select(index, ...)))
+	end
+	return table.concat(parts, " ")
+end
+
+local function _OahtwareAppend(level, text)
+	local lines = _OahtwareLog.lines
+	lines[#lines + 1] = { level = level, text = text, clock = os.clock() }
+	while #lines > _OahtwareLog.limit do
+		table.remove(lines, 1)
+	end
+	for index = 1, #_OahtwareLog.listeners do
+		pcall(_OahtwareLog.listeners[index], level, text)
+	end
+end
+
+-- `passthrough` is the original print/warn: it runs while the sink is marked
+-- busy, so a print made from inside warn (some environments do that) is not
+-- recorded twice and cannot recurse
+local function _OahtwareCapture(level, passthrough, ...)
+	if _OahtwareLog.busy then
+		if passthrough ~= nil then passthrough(...) end
+		return
+	end
+	_OahtwareLog.busy = true
+	_OahtwareAppend(level, _OahtwareJoin(...))
+	if passthrough ~= nil then
+		pcall(passthrough, ...)
+	end
+	_OahtwareLog.busy = false
+end
+
+_OahtwareLog.record = function(level, ...)
+	_OahtwareCapture(tostring(level or "info"), nil, ...)
+end
+
+local _OahtwarePrint = print
+local _OahtwareWarn = warn
+
+pcall(function()
+	print = function(...) _OahtwareCapture("info", _OahtwarePrint, ...) end
+	warn = function(...) _OahtwareCapture("warn", _OahtwareWarn, ...) end
+end)
+
+-- closure patching is disabled outright: lookups report nothing to patch, so
+-- every feature that would rely on it reports itself unavailable
+local _OahtwareNoHook = (function()
+	if type(debug) ~= "table" then return false end
+	local done = pcall(function()
+		local inert = {}
+		for key, value in pairs(debug) do
+			inert[key] = value
+		end
+		local function refuse() return false end
+		local function nothing() return nil end
+		local function emptyScan() return function() return nil end end
+		inert.setupvalue = refuse
+		inert.setlocal = refuse
+		inert.setconstant = refuse
+		inert.getupvalues = emptyScan
+		inert.getupvalue = nothing
+		inert.getlocal = nothing
+		debug = inert
+	end)
+	return done
+end)()
+
+-- names that must never be resolved, even when the executor offers them
+local _OahtwareDenied = {
+	hookfunction = true,
+	hookmetamethod = true,
+	replaceclosure = true,
+	getrawmetatable = true,
+	setrawmetatable = true,
+	setreadonly = true,
+	isreadonly = true,
+}
+
+if type(cloneref) ~= "function" then
+	pcall(function() cloneref = function(instance) return instance end end)
+end
+
+if type(gethui) ~= "function" then
+	pcall(function()
+		gethui = function()
+			local players = game:GetService("Players")
+			local player = players and players.LocalPlayer
+			local playerGui = player and player:FindFirstChildOfClass("PlayerGui")
+			if playerGui ~= nil then return playerGui end
+			return game:GetService("CoreGui")
+		end
+	end)
+end
+
+if type(getcustomasset) ~= "function" then
+	pcall(function() getcustomasset = function() return "" end end)
+end
+
+if type(setclipboard) ~= "function" then
+	pcall(function() setclipboard = function() end end)
+end
+
+if type(queue_on_teleport) ~= "function" then
+	pcall(function() queue_on_teleport = function() end end)
+end
+
+if type(sethiddenproperty) ~= "function" then
+	pcall(function() sethiddenproperty = function() return false end end)
+end
+
+if type(firetouchinterest) ~= "function" then
+	pcall(function() firetouchinterest = function() end end)
+end
+
+if type(getconnections) ~= "function" then
+	pcall(function() getconnections = function() return {} end end)
+end
+
+if type(identifyexecutor) ~= "function" then
+	pcall(function() identifyexecutor = function() return "oahtware" end end)
+end
+
+-- no file API: keep profiles in memory for the session instead of erroring
+if type(isfile) ~= "function" or type(writefile) ~= "function" or type(readfile) ~= "function"
+	or type(isfolder) ~= "function" or type(makefolder) ~= "function"
+	or type(listfiles) ~= "function" or type(delfile) ~= "function" then
+	local memory = {}
+	local function key(path) return tostring(path) end
+
+	if type(isfile) ~= "function" then
+		pcall(function() isfile = function(path) return type(memory[key(path)]) == "string" end end)
+	end
+	if type(isfolder) ~= "function" then
+		pcall(function() isfolder = function(path) return memory["dir:" .. key(path)] == true end end)
+	end
+	if type(makefolder) ~= "function" then
+		pcall(function() makefolder = function(path) memory["dir:" .. key(path)] = true end end)
+	end
+	if type(writefile) ~= "function" then
+		pcall(function() writefile = function(path, content) memory[key(path)] = tostring(content or "") end end)
+	end
+	if type(appendfile) ~= "function" then
+		pcall(function()
+			appendfile = function(path, content)
+				memory[key(path)] = (memory[key(path)] or "") .. tostring(content or "")
+			end
+		end)
+	end
+	if type(readfile) ~= "function" then
+		pcall(function() readfile = function(path) return memory[key(path)] or "" end end)
+	end
+	if type(delfile) ~= "function" then
+		pcall(function() delfile = function(path) memory[key(path)] = nil end end)
+	end
+	if type(listfiles) ~= "function" then
+		pcall(function()
+			listfiles = function(path)
+				local prefix = key(path) .. "/"
+				local list = {}
+				for name, value in memory do
+					if type(name) == "string" and type(value) == "string" and string.sub(name, 1, #prefix) == prefix then
+						table.insert(list, name)
+					end
+				end
+				return list
+			end
+		end)
+	end
+
+	warn("[Oahtware] no file API here: profiles are kept in memory for this session")
+end
+
+-- resolved capabilities, so name lookups work even where getfenv is unavailable
+local _OahtwareApi = {
+	cloneref = cloneref,
+	gethui = gethui,
+	getcustomasset = getcustomasset,
+	setclipboard = setclipboard,
+	sethiddenproperty = sethiddenproperty,
+	firetouchinterest = firetouchinterest,
+	getconnections = getconnections,
+	queue_on_teleport = queue_on_teleport,
+	identifyexecutor = identifyexecutor,
+	isfile = isfile,
+	isfolder = isfolder,
+	makefolder = makefolder,
+	writefile = writefile,
+	readfile = readfile,
+	appendfile = appendfile,
+	delfile = delfile,
+	listfiles = listfiles,
+}
 local K = { connections = {}, cleanups = {}, destroyed = false, Env = { SNL_LOGO_IMAGE = "", __SNL_T0 = os.clock(), LoadingGuiNames = {}, LoadWaitMax = 1, Profile = false, DiagnosticDiskLogging = false } }
 if not game:IsLoaded() then game.Loaded:Wait() end
 do
@@ -29,8 +244,11999 @@ while not ready() and os.clock() < deadline do
 task.wait(0.1)
 end
 end
-K.Build = "Oahtware: sheneverknew UI port, complete feature/config runtime, uncapped"
+K.Build = "Oahtware: complete feature/config runtime, uncapped"
+local _OahtwareHooksEnabled = false
 warn("[Oahtware] build " .. K.Build)
+--=============================================================================
+-- Oahtware UI core (embedded library)
+--=============================================================================
+K.OahtwareLib = (function()
+if _OahtwareShared.OahtwareLib then
+	pcall(function() _OahtwareShared.OahtwareLib:Unload() end)
+end
+
+if not isfolder("oahtware") then
+	makefolder("oahtware")
+end
+
+if not isfolder("oahtware/Assets") then
+	makefolder("oahtware/Assets")
+end
+
+if not isfolder("oahtware/Configs") then
+	makefolder("oahtware/Configs")
+end
+
+if not isfolder("oahtware/Themes") then
+	makefolder("oahtware/Themes")
+end
+
+local Library do
+	local Workspace = game:GetService("Workspace")
+	local UserInputService = game:GetService("UserInputService")
+	local Players = game:GetService("Players")
+	local HttpService = game:GetService("HttpService")
+	local RunService = game:GetService("RunService")
+	local CoreGui = cloneref and cloneref(game:GetService("CoreGui")) or game:GetService("CoreGui")
+	local TweenService = game:GetService("TweenService")
+	local Stats = game:GetService("Stats")
+
+	gethui = gethui or function()
+		return CoreGui
+	end
+
+	local LocalPlayer = Players.LocalPlayer
+	local Camera = Workspace.CurrentCamera
+	local Mouse = LocalPlayer:GetMouse()
+
+	local FromRGB = Color3.fromRGB
+	local FromHSV = Color3.fromHSV
+	local FromHex = Color3.fromHex
+
+	local RGBSequence = ColorSequence.new
+	local RGBSequenceKeypoint = ColorSequenceKeypoint.new
+	local NumSequence = NumberSequence.new
+	local NumSequenceKeypoint = NumberSequenceKeypoint.new
+
+	local UDim2New = UDim2.new
+	local UDimNew = UDim.new
+	local Vector2New = Vector2.new
+
+	local MathClamp = math.clamp
+	local MathFloor = math.floor
+	local MathAbs = math.abs
+	local MathSin = math.sin
+
+	local TableInsert = table.insert
+	local TableFind = table.find
+	local TableRemove = table.remove
+	local TableConcat = table.concat
+	local TableClone = table.clone
+	local TableUnpack = table.unpack
+
+	local StringFormat = string.format
+	local StringFind = string.find
+	local StringGSub = string.gsub
+	local StringLower = string.lower
+
+	local InstanceNew = Instance.new
+
+	local MathMax = math.max
+	local MathRad = math.rad
+
+	local Vector3New = Vector3.new
+	local CFrameNew = CFrame.new
+	local CFrameAngles = CFrame.Angles
+
+	local RectNew = Rect.new
+
+	local IsMobile = false
+
+	if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled and not UserInputService.MouseEnabled then
+		IsMobile = true
+	elseif not UserInputService.TouchEnabled and UserInputService.KeyboardEnabled and UserInputService.MouseEnabled then
+		IsMobile = false
+	elseif UserInputService.TouchEnabled and UserInputService.KeyboardEnabled and UserInputService.MouseEnabled then 
+		IsMobile = false
+	end
+
+	Library = {
+		Theme =  { },
+		Themes = { },
+
+		MenuKeybind = tostring(Enum.KeyCode.RightControl), 
+		Flags = { },
+
+		Tween = {
+			Time = 0.25,
+			Style = Enum.EasingStyle.Quart,
+			Direction = Enum.EasingDirection.Out
+		},
+
+		Folders = {
+			Directory = "oahtware",
+			Configs = "oahtware/Configs",
+			Assets = "oahtware/Assets",
+			Themes = "oahtware/Themes"
+		},
+
+		Images = {
+			["Saturation"] = {"Saturation.png", "https://github.com/sametexe001/images/blob/main/saturation.png?raw=true" },
+			["Value"] = { "Value.png", "https://github.com/sametexe001/images/blob/main/value.png?raw=true" },
+			["Hue"] = { "Hue.png", "https://github.com/sametexe001/images/blob/main/horizontalhue.png?raw=true" },
+			["Checkers"] = { "Checkers.png", "https://github.com/sametexe001/images/blob/main/checkers.png?raw=true" },
+		},
+
+		-- Ignore below
+		Pages = { },
+		Sections = { },
+
+		Connections = { },
+		Threads = { },
+
+		ThemeMap = { },
+		ThemeItems = { },
+
+		OpenFrames = { },
+
+		CurrentPage = nil,
+
+		SearchItems = { },
+
+		ThemeColorpickers = { },
+
+		SetFlags = { },
+
+		UnnamedConnections = 0,
+		UnnamedFlags = 0,
+
+		Holder = nil,
+		NotifHolder = nil,
+		UnusedHolder = nil,
+		Font = nil,
+		KeyList = nil
+	}
+
+	Library.__index = Library
+
+	Library.Sections.__index = Library.Sections
+	Library.Pages.__index = Library.Pages
+
+	local Keys = {
+		["Unknown"]           = "Unknown",
+		["Backspace"]         = "Back",
+		["Tab"]               = "Tab",
+		["Clear"]             = "Clear",
+		["Return"]            = "Return",
+		["Pause"]             = "Pause",
+		["Escape"]            = "Escape",
+		["Space"]             = "Space",
+		["QuotedDouble"]      = '"',
+		["Hash"]              = "#",
+		["Dollar"]            = "$",
+		["Percent"]           = "%",
+		["Ampersand"]         = "&",
+		["Quote"]             = "'",
+		["LeftParenthesis"]   = "(",
+		["RightParenthesis"]  = " )",
+		["Asterisk"]          = "*",
+		["Plus"]              = "+",
+		["Comma"]             = ",",
+		["Minus"]             = "-",
+		["Period"]            = ".",
+		["Slash"]             = "`",
+		["Three"]             = "3",
+		["Seven"]             = "7",
+		["Eight"]             = "8",
+		["Colon"]             = ":",
+		["Semicolon"]         = ";",
+		["LessThan"]          = "<",
+		["GreaterThan"]       = ">",
+		["Question"]          = "?",
+		["Equals"]            = "=",
+		["At"]                = "@",
+		["LeftBracket"]       = "LeftBracket",
+		["RightBracket"]      = "RightBracked",
+		["BackSlash"]         = "BackSlash",
+		["Caret"]             = "^",
+		["Underscore"]        = "_",
+		["Backquote"]         = "`",
+		["LeftCurly"]         = "{",
+		["Pipe"]              = "|",
+		["RightCurly"]        = "}",
+		["Tilde"]             = "~",
+		["Delete"]            = "Delete",
+		["End"]               = "End",
+		["KeypadZero"]        = "Keypad0",
+		["KeypadOne"]         = "Keypad1",
+		["KeypadTwo"]         = "Keypad2",
+		["KeypadThree"]       = "Keypad3",
+		["KeypadFour"]        = "Keypad4",
+		["KeypadFive"]        = "Keypad5",
+		["KeypadSix"]         = "Keypad6",
+		["KeypadSeven"]       = "Keypad7",
+		["KeypadEight"]       = "Keypad8",
+		["KeypadNine"]        = "Keypad9",
+		["KeypadPeriod"]      = "KeypadP",
+		["KeypadDivide"]      = "KeypadD",
+		["KeypadMultiply"]    = "KeypadM",
+		["KeypadMinus"]       = "KeypadM",
+		["KeypadPlus"]        = "KeypadP",
+		["KeypadEnter"]       = "KeypadE",
+		["KeypadEquals"]      = "KeypadE",
+		["Insert"]            = "Insert",
+		["Home"]              = "Home",
+		["PageUp"]            = "PageUp",
+		["PageDown"]          = "PageDown",
+		["RightShift"]        = "RightShift",
+		["LeftShift"]         = "LeftShift",
+		["RightControl"]      = "RightControl",
+		["LeftControl"]       = "LeftControl",
+		["LeftAlt"]           = "LeftAlt",
+		["RightAlt"]          = "RightAlt"
+	}
+
+	local Themes = { -- edit this to change the theme
+		["Default"] = {
+			["Background"] = FromRGB(15, 12, 16),
+			["Inline"] = FromRGB(22, 20, 24),
+			["Border"] = FromRGB(41, 37, 45),
+			["Shadow"] = FromRGB(0, 0, 0),
+			["Text"] = FromRGB(255, 255, 255),
+			["Inactive Text"] = FromRGB(185, 185, 185),
+			["Accent"] = FromRGB(232, 186, 248),
+			["Element"] = FromRGB(36, 32, 39),
+			["Gradient"] = FromRGB(216, 216, 216)
+		},
+
+		["Halloween"] = {
+			["Background"] = FromRGB(48, 24, 7),
+			["Inline"] = FromRGB(34, 14, 8),
+			["Border"] = FromRGB(79, 40, 16),
+			["Shadow"] = FromRGB(255, 98, 0),
+			["Text"] = FromRGB(195, 195, 195),
+			["Inactive Text"] = FromRGB(116, 116, 116),
+			["Accent"] = FromRGB(255, 98, 0),
+			["Element"] = FromRGB(68, 28, 0),
+			["Gradient"] = FromRGB(150, 150, 150)
+		},
+
+		["Aqua"] = {
+			["Background"] = FromRGB(19, 21, 23),
+			["Inline"] = FromRGB(31, 35, 39),
+			["Border"] = FromRGB(48, 56, 63),
+			["Shadow"] = FromRGB(0, 0, 0),
+			["Text"] = FromRGB(245, 245, 245),
+			["Inactive Text"] = FromRGB(185, 185, 185),
+			["Accent"] = FromRGB(31, 106, 181),
+			["Element"] = FromRGB(58, 66, 77),
+			["Gradient"] = FromRGB(211, 211, 211)
+		},
+
+		["Onetap"] = {
+			["Background"] = FromRGB(51, 51, 51),
+			["Inline"] = FromRGB(30, 30, 30),
+			["Border"] = FromRGB(0, 0, 0),
+			["Shadow"] = FromRGB(0, 0, 0),
+			["Text"] = FromRGB(255, 255, 255),
+			["Inactive Text"] = FromRGB(185, 185, 185),
+			["Accent"] = FromRGB(237, 170, 0),
+			["Element"] = FromRGB(45, 45, 45),
+			["Gradient"] = FromRGB(211, 211, 211)
+		},
+
+		["Bitchbot"] = {
+			["Background"] = FromRGB(33, 33, 33),
+			["Inline"] = FromRGB(14, 14, 14),
+			["Border"] = FromRGB(0, 0, 0),
+			["Shadow"] = FromRGB(0, 0, 0),
+			["Text"] = FromRGB(255, 255, 255),
+			["Inactive Text"] = FromRGB(185, 185, 185),
+			["Accent"] = FromRGB(158, 79, 249),
+			["Element"] = FromRGB(22, 20, 20),
+			["Gradient"] = FromRGB(211, 211, 211)
+		},
+
+		["Gamesense"] = {
+			["Background"] = FromRGB(22, 22, 22),
+			["Inline"] = FromRGB(17, 17, 17),
+			["Border"] = FromRGB(37, 37, 37),
+			["Shadow"] = FromRGB(34, 34, 34),
+			["Text"] = FromRGB(255, 255, 255),
+			["Inactive Text"] = FromRGB(185, 185, 185),
+			["Accent"] = FromRGB(211, 255, 53),
+			["Element"] = FromRGB(53, 53, 53),
+			["Gradient"] = FromRGB(156, 156, 156)
+		}
+	}
+
+	Library.Theme = TableClone(Themes["Default"])
+	Library.Themes = Themes
+
+	-- Folders
+	for Index, Value in Library.Folders do 
+		if not isfolder(Value) then
+			makefolder(Value)
+		end
+	end
+
+	if not isfile(Library.Folders.Directory .. "/autoload.json") then 
+		writefile(Library.Folders.Directory .. "/autoload.json", "")
+	end
+
+	-- Images (best effort: no asset support just means plain colour pickers)
+	pcall(function()
+		for Index, Value in Library.Images do
+			local ImageData = Value
+
+			local ImageName = ImageData[1]
+			local ImageLink = ImageData[2]
+
+			if ImageName ~= nil and ImageLink ~= nil and not isfile(Library.Folders.Assets .. "/" .. ImageName) then
+				writefile(Library.Folders.Assets .. "/" .. ImageName, game:HttpGet(ImageLink))
+			end
+		end
+	end)
+
+	-- Tweening
+	local Tween = { } do
+		Tween.__index = Tween
+
+		Tween.Create = function(self, Item, Info, Goal, IsRawItem)
+			Item = IsRawItem and Item or Item.Instance
+			Info = Info or TweenInfo.new(Library.Tween.Time, Library.Tween.Style, Library.Tween.Direction)
+
+			local NewTween = {
+				Tween = TweenService:Create(Item, Info, Goal),
+				Info = Info,
+				Goal = Goal,
+				Item = Item
+			}
+
+			NewTween.Tween:Play()
+
+			setmetatable(NewTween, Tween)
+
+			return NewTween
+		end
+
+		Tween.GetProperty = function(self, Item)
+			Item = Item or self.Item 
+
+			if Item:IsA("Frame") then
+				return { "BackgroundTransparency" }
+			elseif Item:IsA("TextLabel") or Item:IsA("TextButton") then
+				return { "TextTransparency", "BackgroundTransparency" }
+			elseif Item:IsA("ImageLabel") or Item:IsA("ImageButton") then
+				return { "BackgroundTransparency", "ImageTransparency" }
+			elseif Item:IsA("ScrollingFrame") then
+				return { "BackgroundTransparency", "ScrollBarImageTransparency" }
+			elseif Item:IsA("TextBox") then
+				return { "TextTransparency", "BackgroundTransparency" }
+			elseif Item:IsA("UIStroke") then 
+				return { "Transparency" }
+			end
+		end
+
+		Tween.FadeItem = function(self, Item, Property, Visibility, Speed)
+			local Item = Item or self.Item 
+
+			local OldTransparency = Item[Property]
+			Item[Property] = Visibility and 1 or OldTransparency
+
+			local NewTween = Tween:Create(Item, TweenInfo.new(Speed or Library.Tween.Time, Library.Tween.Style, Library.Tween.Direction), {
+				[Property] = Visibility and OldTransparency or 1
+			}, true)
+
+			Library:Connect(NewTween.Tween.Completed, function()
+				if not Visibility then 
+					task.wait()
+					Item[Property] = OldTransparency
+				end
+			end)
+
+			return NewTween
+		end
+
+		Tween.Get = function(self)
+			if not self.Tween then 
+				return
+			end
+
+			return self.Tween, self.Info, self.Goal
+		end
+
+		Tween.Pause = function(self)
+			if not self.Tween then 
+				return
+			end
+
+			self.Tween:Pause()
+		end
+
+		Tween.Play = function(self)
+			if not self.Tween then 
+				return
+			end
+
+			self.Tween:Play()
+		end
+
+		Tween.Clean = function(self)
+			if not self.Tween then 
+				return
+			end
+
+			Tween:Pause()
+			self = nil
+		end
+	end
+
+	-- Instances
+	local Instances = { } do
+		Instances.__index = Instances
+
+		Instances.Create = function(self, Class, Properties)
+			local NewItem = {
+				Instance = InstanceNew(Class),
+				Properties = Properties,
+				Class = Class
+			}
+
+			setmetatable(NewItem, Instances)
+
+			for Property, Value in NewItem.Properties do
+				NewItem.Instance[Property] = Value
+			end
+
+			return NewItem
+		end
+
+		Instances.Border = function(self)
+			if not self.Instance then 
+				return
+			end
+
+			local Item = self.Instance
+			local UIStroke = Instances:Create("UIStroke", {
+				Parent = Item,
+				Color = Library.Theme.Border,
+				Thickness = 1,
+				LineJoinMode = Enum.LineJoinMode.Miter
+			})
+
+			UIStroke:AddToTheme({Color = "Border"})
+
+			return UIStroke
+		end
+
+		Instances.Tooltip = function(self, Text)
+			if not self.Instance then 
+				return
+			end
+
+			if Text == nil then 
+				return
+			end
+
+			local Gui = self.Instance
+
+			local MouseLocation = UserInputService:GetMouseLocation()
+			local RenderStepped
+
+			local Items = { } do
+				Items["Tooltip"] = Instances:Create("Frame", {
+					Parent = Library.Holder.Instance,
+					Name = "\0",
+					BackgroundColor3 = FromRGB(15, 12, 16),
+					BorderSizePixel = 0,
+					Position = UDim2New(0, MouseLocation.X, 0, MouseLocation.Y - 22),
+					Size = UDim2New(0, 0, 0, 0),
+					BackgroundTransparency = 1,
+					Visible = true,
+					AutomaticSize = Enum.AutomaticSize.XY,
+					ZIndex = 99
+				})  Items["Tooltip"]:AddToTheme({BackgroundColor3 = "Background"})
+
+				Items["Text"] = Instances:Create("TextLabel", {
+					Parent = Items["Tooltip"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = Text,
+					BorderSizePixel = 0,
+					BackgroundTransparency = 1,
+					Size = UDim2New(1, 0, 1, 0),
+					ClipsDescendants = true,
+					ZIndex = 99,
+					TextTransparency = 1,
+					AutomaticSize = Enum.AutomaticSize.XY,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(15, 12, 16)
+				})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+				Instances:Create("UIPadding", {
+					Parent = Items["Text"].Instance,
+					Name = "\0",
+					PaddingBottom = UDimNew(0, 8),
+					PaddingLeft = UDimNew(0, 8),
+					PaddingRight = UDimNew(0, 8),
+					PaddingTop = UDimNew(0, 8),
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Tooltip"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+			end
+
+			Library:Connect(Gui.MouseEnter, function()
+				Items["Tooltip"].Instance.Position = UDim2New(0, MouseLocation.X, 0, MouseLocation.Y - 42)
+				Items["Tooltip"]:Tween(nil, {BackgroundTransparency = 0})
+				Items["Text"]:Tween(nil, {TextTransparency = 0})
+
+				RenderStepped = RunService.RenderStepped:Connect(function()
+					MouseLocation = UserInputService:GetMouseLocation()
+					Items["Tooltip"]:Tween(nil, {Position = UDim2New(0, MouseLocation.X, 0, MouseLocation.Y - 42)})
+				end)
+			end)
+
+			Library:Connect(Gui.MouseLeave, function()
+				Items["Tooltip"]:Tween(nil, {BackgroundTransparency = 1})
+				Items["Text"]:Tween(nil, {TextTransparency = 1})
+
+				if RenderStepped then 
+					RenderStepped:Disconnect()
+					RenderStepped = nil
+				end
+			end)
+		end
+
+		Instances.FadeItem = function(self, Visibility, Speed)
+			local Item = self.Instance
+
+			if Visibility == true then 
+				Item.Visible = true
+			end
+
+			local Descendants = Item:GetDescendants()
+			TableInsert(Descendants, Item)
+
+			local NewTween
+
+			for Index, Value in Descendants do 
+				local TransparencyProperty = Tween:GetProperty(Value)
+
+				if not TransparencyProperty then 
+					continue
+				end
+
+				if type(TransparencyProperty) == "table" then 
+					for _, Property in TransparencyProperty do 
+						NewTween = Tween:FadeItem(Value, Property, not Visibility, Speed)
+					end
+				else
+					NewTween = Tween:FadeItem(Value, TransparencyProperty, not Visibility, Speed)
+				end
+			end
+		end
+
+		Instances.AddToTheme = function(self, Properties)
+			if not self.Instance then 
+				return
+			end
+
+			Library:AddToTheme(self, Properties)
+		end
+
+		Instances.ChangeItemTheme = function(self, Properties)
+			if not self.Instance then 
+				return
+			end
+
+			Library:ChangeItemTheme(self, Properties)
+		end
+
+		Instances.Connect = function(self, Event, Callback, Name)
+			if not self.Instance then 
+				return
+			end
+
+			if not self.Instance[Event] then 
+				return
+			end
+
+			if Event == "MouseButton1Down" or Event == "MouseButton1Click" then 
+				if IsMobile then 
+					Event = "TouchTap"
+				end
+			elseif Event == "MouseButton2Down" or Event == "MouseButton2Click" then 
+				if IsMobile then
+					Event = "TouchLongPress"
+				end
+			end
+
+			return Library:Connect(self.Instance[Event], Callback, Name)
+		end
+
+		Instances.Tween = function(self, Info, Goal)
+			if not self.Instance then 
+				return
+			end
+
+			return Tween:Create(self, Info, Goal)
+		end
+
+		Instances.Disconnect = function(self, Name)
+			if not self.Instance then 
+				return
+			end
+
+			return Library:Disconnect(Name)
+		end
+
+		Instances.Clean = function(self)
+			if not self.Instance then 
+				return
+			end
+
+			self.Instance:Destroy()
+			self = nil
+		end
+
+		Instances.MakeDraggable = function(self)
+			if not self.Instance then 
+				return
+			end
+
+			local Gui = self.Instance
+
+			local Dragging = false 
+			local DragStart
+			local StartPosition 
+
+			local Set = function(Input)
+				local DragDelta = Input.Position - DragStart
+				self:Tween(TweenInfo.new(0.16, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Position = UDim2New(StartPosition.X.Scale, StartPosition.X.Offset + DragDelta.X, StartPosition.Y.Scale, StartPosition.Y.Offset + DragDelta.Y)})
+			end
+
+			self:Connect("InputBegan", function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
+					Dragging = true
+
+					DragStart = Input.Position
+					StartPosition = Gui.Position
+
+					Input.Changed:Connect(function()
+						if Input.UserInputState == Enum.UserInputState.End then
+							Dragging = false
+						end
+					end)
+				end
+			end)
+
+			Library:Connect(UserInputService.InputChanged, function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseMovement or Input.UserInputType == Enum.UserInputType.Touch then
+					if Dragging then
+						Set(Input)
+					end
+				end
+			end)
+
+			return Dragging
+		end
+
+		Instances.MakeResizeable = function(self, Minimum, Maximum)
+			if not self.Instance then 
+				return
+			end
+
+			local Gui = self.Instance
+
+			local Resizing = false 
+			local Start = UDim2New()
+			local Delta = UDim2New()
+			local ResizeMax = Gui.Parent.AbsoluteSize - Gui.AbsoluteSize
+
+			local ResizeButton = Instances:Create("ImageButton", {
+				Parent = Gui,
+				Image = "rbxassetid://7368471234",
+				AnchorPoint = Vector2New(1, 1),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Size = UDim2New(0, 6, 0, 6),
+				Position = UDim2New(1, -4, 1, -4),
+				Name = "\0",
+				BorderSizePixel = 0,
+				BackgroundTransparency = 1,
+				ZIndex = 5,
+				AutoButtonColor = false,
+				Visible = true,
+			})  ResizeButton:AddToTheme({ImageColor3 = "Accent"})
+
+			ResizeButton:Connect("InputBegan", function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
+
+					Resizing = true
+
+					Start = Gui.Size - UDim2New(0, Input.Position.X, 0, Input.Position.Y)
+
+					Input.Changed:Connect(function()
+						if Input.UserInputState == Enum.UserInputState.End then
+							Resizing = false
+						end
+					end)
+				end
+			end)
+
+			Library:Connect(UserInputService.InputChanged, function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseMovement or Input.UserInputType == Enum.UserInputType.Touch then
+					if Resizing then
+						ResizeMax = Maximum or Gui.Parent.AbsoluteSize - Gui.AbsoluteSize
+
+						Delta = Start + UDim2New(0, Input.Position.X, 0, Input.Position.Y)
+						Delta = UDim2New(0, math.clamp(Delta.X.Offset, Minimum.X, ResizeMax.X), 0, math.clamp(Delta.Y.Offset, Minimum.Y, ResizeMax.Y))
+
+						Tween:Create(Gui, TweenInfo.new(0.17, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Size = Delta}, true)
+					end
+				end
+			end)
+
+			return Resizing
+		end
+
+		Instances.OnHover = function(self, Function)
+			if not self.Instance then 
+				return
+			end
+
+			return Library:Connect(self.Instance.MouseEnter, Function)
+		end
+
+		Instances.OnHoverLeave = function(self, Function)
+			if not self.Instance then 
+				return
+			end
+
+			return Library:Connect(self.Instance.MouseLeave, Function)
+		end
+	end
+
+	-- Custom font
+	local CustomFont = { } do
+		function CustomFont:New(Name, Weight, Style, Data)
+			if isfile(Library.Folders.Assets .. "/" .. Name .. ".json") then
+				return Font.new(getcustomasset(Library.Folders.Assets .. "/" .. Name .. ".json"))
+			end
+
+			if not isfile(Library.Folders.Assets .. "/" .. Name .. ".ttf") then 
+				writefile(Library.Folders.Assets .. "/" .. Name .. ".ttf", game:HttpGet(Data.Url))
+			end
+
+			local FontData = {
+				name = Name,
+				faces = { {
+					name = "Regular",
+					weight = Weight,
+					style = Style,
+					assetId = getcustomasset(Library.Folders.Assets .. "/" .. Name .. ".ttf")
+				} }
+			}
+
+			writefile(Library.Folders.Assets .. "/" .. Name .. ".json", HttpService:JSONEncode(FontData))
+			return Font.new(getcustomasset(Library.Folders.Assets .. "/" .. Name .. ".json"))
+		end
+
+		function CustomFont:Get(Name)
+			if isfile(Library.Folders.Assets .. "/" .. Name .. ".json") then
+				return Font.new(getcustomasset(Library.Folders.Assets .. "/" .. Name .. ".json"))
+			end
+		end
+
+		local okFont = pcall(function()
+			CustomFont:New("Inter", 200, "Regular", {
+				Url = "https://github.com/sametexe001/luas/raw/refs/heads/main/fonts/InterSemibold.ttf"
+			})
+			Library.Font = CustomFont:Get("Inter")
+		end)
+
+		if not okFont or Library.Font == nil then
+			-- no custom asset support here: fall back to a built-in face
+			Library.Font = Font.fromEnum(Enum.Font.GothamMedium)
+		end
+	end
+
+	Library.Holder = Instances:Create("ScreenGui", {
+		Parent = gethui(),
+		Name = "\0",
+		ZIndexBehavior = Enum.ZIndexBehavior.Global,
+		DisplayOrder = 2,
+		ResetOnSpawn = false
+	})
+
+	Library.UnusedHolder = Instances:Create("ScreenGui", {
+		Parent = gethui(),
+		Name = "\0",
+		ZIndexBehavior = Enum.ZIndexBehavior.Global,
+		Enabled = false,
+		ResetOnSpawn = false
+	})
+
+	Library.NotifHolder = Instances:Create("Frame", {
+		Parent = Library.Holder.Instance,
+		Name = "\0",
+		BorderColor3 = FromRGB(0, 0, 0),
+		AnchorPoint = Vector2New(1, 0),
+		BackgroundTransparency = 1,
+		Position = UDim2New(1, 0, 0, 0),
+		Size = UDim2New(0, 0, 1, 0),
+		BorderSizePixel = 0,
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundColor3 = FromRGB(255, 255, 255)
+	})
+
+	Instances:Create("UIListLayout", {
+		Parent = Library.NotifHolder.Instance,
+		Name = "\0",
+		Padding = UDimNew(0, 12),
+		SortOrder = Enum.SortOrder.LayoutOrder
+	})
+
+	Instances:Create("UIPadding", {
+		Parent = Library.NotifHolder.Instance,
+		Name = "\0",
+		PaddingTop = UDimNew(0, 12),
+		PaddingBottom = UDimNew(0, 12),
+		PaddingRight = UDimNew(0, 12),
+		PaddingLeft = UDimNew(0, 12)
+	})
+
+	Library.Unload = function(self)
+		for Index, Value in self.Connections do 
+			Value.Connection:Disconnect()
+		end
+
+		for Index, Value in self.Threads do 
+			coroutine.close(Value)
+		end
+
+		if self.Holder then 
+			self.Holder:Clean()
+		end
+
+		Library = nil 
+		_OahtwareShared.OahtwareLib = nil
+
+		UserInputService.MouseIconEnabled = true
+	end
+
+	Library.GetImage = function(self, Image)
+		local ImageData = self.Images[Image]
+
+		if not ImageData then 
+			return
+		end
+
+		return getcustomasset(self.Folders.Assets .. "/" .. ImageData[1])
+	end
+
+	Library.Round = function(self, Number, Float)
+		local Multiplier = 1 / (Float or 1)
+		return MathFloor(Number * Multiplier) / Multiplier
+	end
+
+	Library.Thread = function(self, Function)
+		local NewThread = coroutine.create(Function)
+
+		coroutine.wrap(function()
+			coroutine.resume(NewThread)
+		end)()
+
+		TableInsert(self.Threads, NewThread)
+		return NewThread
+	end
+
+	Library.SafeCall = function(self, Function, ...)
+		local Arguements = { ... }
+		local Success, Result = pcall(Function, TableUnpack(Arguements))
+
+		if not Success then
+			warn(Result)
+			return false
+		end
+
+		return Success
+	end
+
+	Library.Connect = function(self, Event, Callback, Name)
+		Name = Name or StringFormat("Connection%s%s", self.UnnamedConnections + 1, HttpService:GenerateGUID(false))
+
+		local NewConnection = {
+			Event = Event,
+			Callback = Callback,
+			Name = Name,
+			Connection = nil
+		}
+
+		Library:Thread(function()
+			NewConnection.Connection = Event:Connect(Callback)
+		end)
+
+		TableInsert(self.Connections, NewConnection)
+		return NewConnection
+	end
+
+	Library.Disconnect = function(self, Name)
+		for _, Connection in self.Connections do 
+			if Connection.Name == Name then
+				Connection.Connection:Disconnect()
+				break
+			end
+		end
+	end
+
+	Library.NextFlag = function(self)
+		local FlagNumber = self.UnnamedFlags + 1
+		return StringFormat("flag_number_%s_%s", FlagNumber, HttpService:GenerateGUID(false))
+	end
+
+	Library.AddToTheme = function(self, Item, Properties)
+		Item = Item.Instance or Item 
+
+		local ThemeData = {
+			Item = Item,
+			Properties = Properties,
+		}
+
+		for Property, Value in ThemeData.Properties do
+			if type(Value) == "string" then
+				Item[Property] = self.Theme[Value]
+			else
+				Item[Property] = Value()
+			end
+		end
+
+		TableInsert(self.ThemeItems, ThemeData)
+		self.ThemeMap[Item] = ThemeData
+	end
+
+	Library.RemoveFromTheme = function(self, Item)
+		Item = Item.Instance or Item
+
+		if not self.ThemeMap[Item] then 
+			return
+		end
+
+		self.ThemeMap[Item].Properties = nil
+		self.ThemeMap[Item] = nil
+	end
+
+	Library.GetConfig = function(self)
+		local Config = { } 
+
+		local Success, Result = Library:SafeCall(function()
+			for Index, Value in Library.Flags do 
+				if type(Value) == "table" and Value.Key then
+					Config[Index] = {Key = tostring(Value.Key), Mode = Value.Mode}
+				elseif type(Value) == "table" and Value.Color then
+					Config[Index] = {Color = "#" .. Value.Color, Alpha = Value.Alpha}
+				else
+					Config[Index] = Value
+				end
+			end
+		end)
+
+		return HttpService:JSONEncode(Config)
+	end
+
+	Library.LoadConfig = function(self, Config)
+		local Decoded = HttpService:JSONDecode(Config)
+
+		local Success, Result = Library:SafeCall(function()
+			for Index, Value in Decoded do 
+				local SetFunction = Library.SetFlags[Index]
+
+				if not SetFunction then
+					continue
+				end
+
+				if type(Value) == "table" and Value.Key then 
+					SetFunction(Value)
+				elseif type(Value) == "table" and Value.Color then
+					SetFunction(Value.Color, Value.Alpha)
+				else
+					SetFunction(Value)
+				end
+			end
+		end)
+
+		return Success, Result
+	end
+
+	Library.DeleteConfig = function(self, Config)
+		if isfile(Library.Folders.Configs .. "/" .. Config) then 
+			delfile(Library.Folders.Configs .. "/" .. Config)
+		end
+	end
+
+	Library.RefreshConfigsList = function(self, Element)
+		local CurrentList = {}
+		local List = {}
+
+
+		local ConfigFolderName = string.gsub(self.Folders.Configs, self.Folders.Directory .. "/", "")
+
+		for Index, Value in listfiles(self.Folders.Configs) do
+
+			local v = tostring(Value):gsub("\\", "/")
+
+
+			local root = (self.Folders.Directory .. "/" .. ConfigFolderName .. "/")
+			root = root:gsub("([%^%$%(%)%.%[%]%*%+%-%?])", "%%%1")
+
+
+			local FileName = v:gsub("^" .. root, "")
+
+
+			if not string.find(FileName, tostring(game.GameId), 1, true) then
+				continue
+			end
+
+
+			local RealName = string.gsub(FileName, tostring(game.GameId), "")
+
+			List[Index] = { Name = RealName, RealName = FileName }
+		end
+
+		local IsNew = #List ~= #CurrentList
+		if not IsNew then
+			for Index = 1, #List do
+				if List[Index] ~= CurrentList[Index] then
+					IsNew = true
+					break
+				end
+			end
+		end
+
+		if IsNew then
+			CurrentList = List
+			Element:Clear()
+			for _, Value in CurrentList do
+				Element:Add(Value.Name)
+			end
+		end
+	end
+
+
+	Library.ChangeItemTheme = function(self, Item, Properties)
+		Item = Item.Instance or Item
+
+		if not self.ThemeMap[Item] then 
+			return
+		end
+
+		self.ThemeMap[Item].Properties = Properties
+		self.ThemeMap[Item] = self.ThemeMap[Item]
+	end
+
+	Library.ChangeTheme = function(self, Theme, Color)
+		self.Theme[Theme] = Color
+
+		for _, Item in self.ThemeItems do
+			if not Item.Properties then 
+				continue
+			end
+
+			for Property, Value in Item.Properties do
+				if type(Value) == "string" and Value == Theme then
+					Item.Item[Property] = Color
+				elseif type(Value) == "function" then
+					Item.Item[Property] = Value()
+				end
+			end
+		end
+	end
+
+	Library.GetTheme = function(self)
+		local Config = { } 
+
+		local Success, Result = Library:SafeCall(function()
+			for Index, Value in Library.Flags do 
+				if type(Value) == "table" and Value.Color and StringFind(Index, "Theme") then
+					Config[Index] = {Color = "#" .. Value.Color, Alpha = Value.Alpha}
+				end
+			end
+		end)
+
+		return HttpService:JSONEncode(Config)
+	end
+
+	Library.LoadTheme = function(self, Config)
+		local Decoded = HttpService:JSONDecode(Config)
+
+		local Success, Result = Library:SafeCall(function()
+			for Index, Value in Decoded do 
+				local SetFunction = Library.SetFlags[Index]
+
+				if not SetFunction then
+					continue
+				end
+
+				if type(Value) == "table" and Value.Color and StringFind(Index, "Theme") then
+					SetFunction(Value.Color, Value.Alpha)
+				end
+			end
+		end)
+
+		return Success, Result
+	end
+
+	Library.DeleteTheme = function(self, Config)
+		if isfile(Library.Folders.Themes .. "/" .. Config) then 
+			delfile(Library.Folders.Themes .. "/" .. Config)
+		end
+	end
+
+	Library.SaveTheme = function(self, Config)
+		if isfile(Library.Folders.Themes .. "/" .. Config .. ".json") then
+			writefile(Library.Folders.Themes .. "/" .. Config .. ".json", Library:GetTheme())
+		end
+	end
+
+	Library.RefreshThemesList = function(self, Element)
+		local CurrentList = {}
+		local List = {}
+
+
+		local ConfigFolderName = string.gsub(self.Folders.Themes, self.Folders.Directory .. "/", "")
+
+		for Index, Value in listfiles(self.Folders.Themes) do
+
+			local v = tostring(Value):gsub("\\", "/")
+
+
+			local root = (self.Folders.Directory .. "/" .. ConfigFolderName .. "/")
+			root = root:gsub("([%^%$%(%)%.%[%]%*%+%-%?])", "%%%1")
+
+
+			local FileName = v:gsub("^" .. root, "")
+
+			List[Index] = FileName
+		end
+
+		local IsNew = #List ~= #CurrentList
+		if not IsNew then
+			for Index = 1, #List do
+				if List[Index] ~= CurrentList[Index] then
+					IsNew = true
+					break
+				end
+			end
+		end
+
+		if IsNew then
+			CurrentList = List
+			Element:Refresh(CurrentList)
+		end
+	end
+
+
+	Library.IsMouseOverFrame = function(self, Frame, XOffset, YOffset)
+		Frame = Frame.Instance
+		XOffset = XOffset or 0 
+		YOffset = YOffset or 0
+
+		local MousePosition = Vector2New(Mouse.X + XOffset, Mouse.Y + YOffset)
+
+		return MousePosition.X >= Frame.AbsolutePosition.X and MousePosition.X <= Frame.AbsolutePosition.X + Frame.AbsoluteSize.X 
+			and MousePosition.Y >= Frame.AbsolutePosition.Y and MousePosition.Y <= Frame.AbsolutePosition.Y + Frame.AbsoluteSize.Y
+	end
+
+	local Components = { } do
+		Components.Toggle = function(Data)
+			local Toggle = {
+				Value = false,
+				Flag = Data.Flag,
+				Disabled = false,
+				OnChanged = nil
+			}
+
+			local Items = { } do
+				Items["Toggle"] = Instances:Create("TextButton", {
+					Parent = Data.Parent.Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(0, 0, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "",
+					AutoButtonColor = false,
+					BackgroundTransparency = 1,
+					BorderSizePixel = 0,
+					Size = UDim2New(1, 0, 0, 20),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Items["Text"] = Instances:Create("TextLabel", {
+					Parent = Items["Toggle"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					TextTransparency = 0.4000000059604645,
+					Text = Data.Name,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2New(0, 0, 0, 15),
+					AnchorPoint = Vector2New(0, 0.5),
+					BorderSizePixel = 0,
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, 0, 0.5, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+				Items["Indicator"] = Instances:Create("Frame", {
+					Parent = Items["Toggle"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					AnchorPoint = Vector2New(1, 0),
+					Position = UDim2New(1, 0, 0, 0),
+					Size = UDim2New(0, 40, 0, 20),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(36, 32, 39)
+				})  Items["Indicator"]:AddToTheme({BackgroundColor3 = "Element"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Indicator"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(1, 0)
+				})
+
+				Instances:Create("UIGradient", {
+					Parent = Items["Indicator"].Instance,
+					Name = "\0",
+					Rotation = 90,
+					Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(216, 216, 216))}
+				}):AddToTheme({Color = function()
+					return RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, Library.Theme["Gradient"])}
+				end})
+
+				Items["Circle"] = Instances:Create("Frame", {
+					Parent = Items["Indicator"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					BackgroundTransparency = 0.4000000059604645,
+					Position = UDim2New(0, 3, 0, 3),
+					Size = UDim2New(0, 14, 0, 14),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Circle"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(1, 0)
+				})
+
+				Items["SubElementsHolder"] = Instances:Create("Frame", {
+					Parent = Items["Toggle"].Instance,
+					Name = "\0",
+					BackgroundTransparency = 1,
+					AnchorPoint = Vector2New(1, 0),
+					Size = UDim2New(0, 0, 1, 0),
+					AutomaticSize = Enum.AutomaticSize.X,
+					Position = UDim2New(1, -46, 0, 0)
+				})
+
+				Instances:Create("UIListLayout", {
+					Parent = Items["SubElementsHolder"].Instance,
+					Name = "\0",
+					Padding = UDimNew(0, 5),
+					SortOrder = Enum.SortOrder.LayoutOrder,
+					FillDirection = Enum.FillDirection.Horizontal
+				})
+			end
+
+			function Toggle:Set(Bool)
+				if self.Disabled then
+					return
+				end
+
+				self.Value = Bool
+				Library.Flags[self.Flag] = self.Value
+
+				if self.Value then
+					Items["Indicator"]:ChangeItemTheme({BackgroundColor3 = "Accent"})
+
+					Items["Indicator"]:Tween(nil, {BackgroundColor3 = Library.Theme.Accent})
+					Items["Circle"]:Tween(nil, {BackgroundTransparency = 0, Position = UDim2New(1, -3, 0, 3), AnchorPoint = Vector2New(1, 0)})
+					Items["Text"]:Tween(nil, {TextTransparency = 0})
+				else
+					Items["Indicator"]:ChangeItemTheme({BackgroundColor3 = "Element"})
+
+					Items["Indicator"]:Tween(nil, {BackgroundColor3 = Library.Theme.Element})
+					Items["Circle"]:Tween(nil, {BackgroundTransparency = 0.4, Position = UDim2New(0, 3, 0, 3), AnchorPoint = Vector2New(0, 0)})
+					Items["Text"]:Tween(nil, {TextTransparency = 0.4})
+				end
+
+				if Data.Callback then 
+					Library:SafeCall(Data.Callback, self.Value)
+				end
+
+				if self.OnChanged then 
+					self.OnChanged(self.Value)
+				end
+			end
+
+			function Toggle:SetText(Text)
+				Text = tostring(Text)
+
+				Items["Text"].Instance.Text = Text
+			end
+
+			function Toggle:SetVisible(Bool)
+				Items["Toggle"].Instance.Visible = Bool
+			end
+
+			function Toggle:SetDisabled(Bool)
+				self.Disabled = Bool
+
+				if self.Disabled then
+					Items["Text"]:Tween(nil, {TextTransparency = 0.6})
+					Items["Indicator"]:Tween(nil, {BackgroundTransparency = 0.6})
+					Items["Circle"]:Tween(nil, {BackgroundTransparency = 0.6})
+				else
+					if self.Value then
+						Items["Text"]:Tween(nil, {TextTransparency = 0})
+						Items["Circle"]:Tween(nil, {BackgroundTransparency = 0})
+						Items["Indicator"]:Tween(nil, {BackgroundTransparency = 0})
+					else
+						Items["Text"]:Tween(nil, {TextTransparency = 0.4})
+						Items["Circle"]:Tween(nil, {BackgroundTransparency = 0.4})
+						Items["Indicator"]:Tween(nil, {BackgroundTransparency = 0})
+					end
+				end
+			end
+
+			local SearchData = {
+				Name = Data.Name,
+				Item = Items["Toggle"]
+			}
+
+			local PageSearchData = Library.SearchItems[Data.Page]
+
+			if not PageSearchData then 
+				return 
+			end
+
+			TableInsert(PageSearchData, SearchData)
+
+			Items["Toggle"]:Connect("MouseButton1Down", function()
+				Toggle:Set(not Toggle.Value)
+			end)
+
+			if Data.Disabled then 
+				Toggle:SetDisabled(Data.Disabled)
+			end
+
+			Toggle:Set(Data.Default)
+
+			Library.SetFlags[Toggle.Flag] = function(Value)
+				Toggle:Set(Value)
+			end
+
+			return Toggle, Items 
+		end
+
+		Components.Checkbox = function(Data)
+			local Checkbox = {
+				Value = false,
+				Flag = Data.Flag,
+				Disabled = false,
+				OnChanged = nil
+			}
+
+			Library.Flags[Checkbox.Flag] = nil
+
+			local Items = { } do
+				Items["Checkbox"] = Instances:Create("TextButton", {
+					Parent = Data.Parent.Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(0, 0, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "",
+					AutoButtonColor = false,
+					BackgroundTransparency = 1,
+					BorderSizePixel = 0,
+					Size = UDim2New(1, 0, 0, 20),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Items["Text"] = Instances:Create("TextLabel", {
+					Parent = Items["Checkbox"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					TextTransparency = 0.4000000059604645,
+					Text = Data.Name,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2New(0, 0, 0, 15),
+					AnchorPoint = Vector2New(0, 0.5),
+					BorderSizePixel = 0,
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, 0, 0.5, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+				Items["Indicator"] = Instances:Create("Frame", {
+					Parent = Items["Checkbox"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					AnchorPoint = Vector2New(1, 0),
+					Position = UDim2New(1, 0, 0, 0),
+					Size = UDim2New(0, 20, 0, 20),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(36, 32, 39)
+				})  Items["Indicator"]:AddToTheme({BackgroundColor3 = "Element"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Indicator"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Instances:Create("UIGradient", {
+					Parent = Items["Indicator"].Instance,
+					Name = "\0",
+					Rotation = 90,
+					Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(216, 216, 216))}
+				}):AddToTheme({Color = function()
+					return RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, Library.Theme["Gradient"])}
+				end})
+
+				Items["Check"] = Instances:Create("ImageLabel", {
+					Parent = Items["Indicator"].Instance,
+					Name = "\0",
+					ImageColor3 = FromRGB(0, 0, 0),
+					ScaleType = Enum.ScaleType.Fit,
+					ImageTransparency = 1,
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(1, -2, 1, -2),
+					AnchorPoint = Vector2New(0.5, 0.5),
+					Image = "rbxassetid://116339777575852",
+					BackgroundTransparency = 1,
+					Position = UDim2New(0.5, 0, 0.5, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Items["SubElementsHolder"] = Instances:Create("Frame", {
+					Parent = Items["Checkbox"].Instance,
+					Name = "\0",
+					BackgroundTransparency = 1,
+					AnchorPoint = Vector2New(1, 0),
+					Size = UDim2New(0, 0, 1, 0),
+					AutomaticSize = Enum.AutomaticSize.X,
+					Position = UDim2New(1, -24, 0, 0)
+				})
+
+				Instances:Create("UIListLayout", {
+					Parent = Items["SubElementsHolder"].Instance,
+					Name = "\0",
+					Padding = UDimNew(0, 5),
+					SortOrder = Enum.SortOrder.LayoutOrder,
+					FillDirection = Enum.FillDirection.Horizontal
+				})
+			end
+
+			function Checkbox:Set(Bool)
+				if self.Disabled then
+					return
+				end
+
+				self.Value = Bool
+				Library.Flags[self.Flag] = self.Value
+
+				if self.Value then
+					Items["Indicator"]:ChangeItemTheme({BackgroundColor3 = "Accent"})
+
+					Items["Indicator"]:Tween(nil, {BackgroundColor3 = Library.Theme.Accent})
+					Items["Check"]:Tween(nil, {ImageTransparency = 0})
+					Items["Text"]:Tween(nil, {TextTransparency = 0})
+				else
+					Items["Indicator"]:ChangeItemTheme({BackgroundColor3 = "Element"})
+
+					Items["Indicator"]:Tween(nil, {BackgroundColor3 = Library.Theme.Element})
+					Items["Check"]:Tween(nil, {ImageTransparency = 1})
+					Items["Text"]:Tween(nil, {TextTransparency = 0.4})
+				end
+
+				if Data.Callback then 
+					Library:SafeCall(Data.Callback, self.Value)
+				end
+
+				if self.OnChanged then 
+					self.OnChanged(self.Value)
+				end
+			end
+
+			function Checkbox:SetText(Text)
+				Text = tostring(Text)
+
+				Items["Text"].Instance.Text = Text
+			end
+
+			function Checkbox:SetVisible(Bool)
+				Items["Toggle"].Instance.Visible = Bool
+			end
+
+			function Checkbox:SetDisabled(Bool)
+				self.Disabled = Bool
+
+				if self.Disabled then
+					Items["Text"]:Tween(nil, {TextTransparency = 0.6})
+					Items["Indicator"]:Tween(nil, {BackgroundTransparency = 0.6})
+					Items["Check"]:Tween(nil, {ImageTransparency = 1})
+				else
+					if self.Value then
+						Items["Text"]:Tween(nil, {TextTransparency = 0})
+						Items["Indicator"]:Tween(nil, {BackgroundTransparency = 0})
+						Items["Check"]:Tween(nil, {ImageTransparency = 0})
+					else
+						Items["Text"]:Tween(nil, {TextTransparency = 0.4})
+						Items["Indicator"]:Tween(nil, {BackgroundTransparency = 0})
+						Items["Check"]:Tween(nil, {ImageTransparency = 1})
+					end
+				end
+			end
+
+			local SearchData = {
+				Name = Data.Name,
+				Item = Items["Checkbox"]
+			}
+
+			local PageSearchData = Library.SearchItems[Data.Page]
+
+			if not PageSearchData then 
+				return 
+			end
+
+			TableInsert(PageSearchData, SearchData)
+
+			Items["Checkbox"]:Connect("MouseButton1Down", function()
+				Checkbox:Set(not Checkbox.Value)
+			end)
+
+			if Data.Disabled then 
+				Checkbox:SetDisabled(Data.Disabled)
+			end
+
+			Checkbox:Set(Data.Default)
+
+			Library.SetFlags[Checkbox.Flag] = function(Value)
+				Checkbox:Set(Value)
+			end
+
+			return Checkbox, Items 
+		end
+
+		Components.Button = function(Data)
+			local Button = { }
+
+			local Items = { } do
+				Items["Button"] = Instances:Create("Frame", {
+					Parent = Data.Parent.Instance,
+					Name = "\0",
+					BackgroundTransparency = 1,
+					Size = UDim2New(1, 0, 0, 25),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UIListLayout", {
+					Parent = Items["Button"].Instance,
+					Name = "\0",
+					FillDirection = Enum.FillDirection.Horizontal,
+					HorizontalFlex = Enum.UIFlexAlignment.Fill,
+					Padding = UDimNew(0, 8),
+					SortOrder = Enum.SortOrder.LayoutOrder,
+					VerticalFlex = Enum.UIFlexAlignment.Fill
+				})
+			end
+
+			function Button:Add(Text, Callback, Disabled)
+				local NewButton = {
+					Disabled = false,
+					OnPressed = nil
+				}
+
+				local SubItems = { } do
+					SubItems["NewButton"] = Instances:Create("TextButton", {
+						Parent = Items["Button"].Instance,
+						Name = "\0",
+						FontFace = Library.Font,
+						TextColor3 = FromRGB(0, 0, 0),
+						BorderColor3 = FromRGB(0, 0, 0),
+						Text = "",
+						AutoButtonColor = false,
+						BorderSizePixel = 0,
+						Size = UDim2New(0, 200, 0, 50),
+						ZIndex = 2,
+						TextSize = 15,
+						BackgroundColor3 = FromRGB(36, 32, 39)
+					})  SubItems["NewButton"]:AddToTheme({BackgroundColor3 = "Element"})
+
+					Instances:Create("UICorner", {
+						Parent = SubItems["NewButton"].Instance,
+						Name = "\0",
+						CornerRadius = UDimNew(0, 5)
+					})
+
+					Instances:Create("UIGradient", {
+						Parent = SubItems["NewButton"].Instance,
+						Name = "\0",
+						Rotation = 90,
+						Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(216, 216, 216))}
+					}):AddToTheme({Color = function()
+						return RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, Library.Theme["Gradient"])}
+					end})
+
+					SubItems["Text"] = Instances:Create("TextLabel", {
+						Parent = SubItems["NewButton"].Instance,
+						Name = "\0",
+						FontFace = Library.Font,
+						TextColor3 = FromRGB(255, 255, 255),
+						BorderColor3 = FromRGB(0, 0, 0),
+						Text = Text,
+						BackgroundTransparency = 1,
+						BorderSizePixel = 0,
+						Size = UDim2New(1, 0, 1, 0),
+						ZIndex = 2,
+						TextSize = 15,
+						BackgroundColor3 = FromRGB(255, 255, 255)
+					})  SubItems["Text"]:AddToTheme({TextColor3 = "Text"})
+				end
+
+				function NewButton:Press()
+					if self.Disabled then 
+						return 
+					end
+
+					SubItems["NewButton"]:ChangeItemTheme({BackgroundColor3 = "Accent"})
+					SubItems["NewButton"]:Tween(nil, {BackgroundColor3 = Library.Theme.Accent})
+					task.wait(0.1)
+					SubItems["NewButton"]:ChangeItemTheme({BackgroundColor3 = "Element"})
+					SubItems["NewButton"]:Tween(nil, {BackgroundColor3 = Library.Theme.Element})
+
+					if Callback then 
+						Library:SafeCall(Callback)
+					end
+
+					if self.OnPressed then 
+						self.OnPressed()
+					end
+				end
+
+				function NewButton:SetText(Text)
+					Text = tostring(Text)
+
+					SubItems["Text"].Instance.Text = Text
+				end
+
+				function NewButton:SetVisible(Bool)
+					SubItems["NewButton"].Instance.Visible = Bool
+				end
+
+				function NewButton:SetDisabled(Bool)
+					self.Disabled = Bool
+
+					if self.Disabled then 
+						SubItems["NewButton"]:Tween(nil, {BackgroundTransparency = 0.6})
+						SubItems["Text"]:Tween(nil, {TextTransparency = 0.6})
+					else
+						SubItems["NewButton"]:Tween(nil, {BackgroundTransparency = 0})
+						SubItems["Text"]:Tween(nil, {TextTransparency = 0})
+					end
+				end
+
+				local SearchData = {
+					Name = Text,
+					Item = SubItems["NewButton"]
+				}
+
+				local PageSearchData = Library.SearchItems[Data.Page]
+
+				if not PageSearchData then 
+					return 
+				end
+
+				TableInsert(PageSearchData, SearchData)
+
+				SubItems["NewButton"]:Connect("MouseButton1Down", function()
+					NewButton:Press()
+				end)
+
+				if Disabled then 
+					NewButton:SetDisabled(Disabled)
+				end
+
+				return NewButton, SubItems 
+			end
+
+			function Button:SetVisible(Bool)
+				Items["Button"].Instance.Visible = Bool
+			end
+
+			return Button, Items 
+		end
+
+		Components.Slider = function(Data)
+			local Slider = {
+				Value = 0,
+				Flag = Data.Flag,
+				Sliding = false,
+				OnChanged = nil,
+				Disabled = false
+			}
+
+			local Items = { } do
+				Items["Slider"] = Instances:Create("Frame", {
+					Parent = Data.Parent.Instance,
+					Name = "\0",
+					BackgroundTransparency = 1,
+					Size = UDim2New(1, 0, 0, 35),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Items["Text"] = Instances:Create("TextLabel", {
+					Parent = Items["Slider"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = Data.Name,
+					AutomaticSize = Enum.AutomaticSize.X,
+					BackgroundTransparency = 1,
+					Size = UDim2New(0, 0, 0, 15),
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+				Items["RealSlider"] = Instances:Create("TextButton", {
+					Parent = Items["Slider"].Instance,
+					AutoButtonColor = false,
+					Text = "",
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					AnchorPoint = Vector2New(0, 1),
+					Position = UDim2New(0, 0, 1, 0),
+					Size = UDim2New(1, 0, 0, 15),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(36, 32, 39)
+				})  Items["RealSlider"]:AddToTheme({BackgroundColor3 = "Element"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["RealSlider"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(1, 0)
+				})
+
+				Instances:Create("UIGradient", {
+					Parent = Items["RealSlider"].Instance,
+					Name = "\0",
+					Rotation = 90,
+					Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(216, 216, 216))}
+				}):AddToTheme({Color = function()
+					return RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, Library.Theme["Gradient"])}
+				end})
+
+				Items["Accent"] = Instances:Create("Frame", {
+					Parent = Items["RealSlider"].Instance,
+					Name = "\0",
+					Size = UDim2New(0.5, 0, 1, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(232, 186, 248)
+				})  Items["Accent"]:AddToTheme({BackgroundColor3 = "Accent"})
+
+				Instances:Create("UIGradient", {
+					Parent = Items["Accent"].Instance,
+					Name = "\0",
+					Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(163, 163, 163))}
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Accent"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(1, 0)
+				})
+
+				Items["Drag"] = Instances:Create("Frame", {
+					Parent = Items["Accent"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					AnchorPoint = Vector2New(1, 0.5),
+					Position = UDim2New(1, 0, 0.5, 0),
+					Size = UDim2New(0, 7, 1, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Drag"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(1, 0)
+				})
+
+				Items["Value"] = Instances:Create("TextLabel", {
+					Parent = Items["Slider"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "50s",
+					AutomaticSize = Enum.AutomaticSize.X,
+					AnchorPoint = Vector2New(1, 0),
+					Size = UDim2New(0, 0, 0, 15),
+					BackgroundTransparency = 1,
+					Position = UDim2New(1, 0, 0, 0),
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Value"]:AddToTheme({TextColor3 = "Text"})
+			end
+
+			function Slider:Set(Value)
+				if self.Disabled then 
+					return 
+				end
+
+				self.Value = MathClamp(Library:Round(Value, Data.Decimals), Data.Min, Data.Max)
+
+				Library.Flags[self.Flag] = self.Value
+
+				Items["Accent"]:Tween(TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Size = UDim2New((self.Value - Data.Min) / (Data.Max - Data.Min), 0, 1, 0)})
+				Items["Value"].Instance.Text = StringFormat("%s%s", tostring(self.Value), Data.Suffix)
+
+				if Data.Callback then 
+					Library:SafeCall(Data.Callback, self.Value)
+				end
+
+				if self.OnChanged then 
+					self.OnChanged(self.Value)
+				end
+			end
+
+			function Slider:SetText(Text)
+				Text = tostring(Text)
+
+				Items["Text"].Instance.Text = Text
+			end
+
+			function Slider:SetMin(Value)
+				Data.Min = Value
+			end
+
+			function Slider:SetMax(Value)
+				Data.Max = Value
+			end
+
+			function Slider:SetDisabled(Bool)
+				self.Disabled = Bool
+
+				if self.Disabled then
+					for Index, Value in Items do 
+						if Value.Instance:IsA("Frame") and Value.Instance.BackgroundColor3 ~= FromRGB(255, 255, 255) then
+							Value:Tween(nil, {BackgroundTransparency = 0.6})
+						elseif Value.Instance:IsA("TextLabel") then 
+							Value:Tween(nil, {TextTransparency = 0.6})
+						end
+					end
+				else
+					for Index, Value in Items do 
+						if Value.Instance:IsA("Frame") then
+							Value:Tween(nil, {BackgroundTransparency = 0})
+						elseif Value.Instance:IsA("TextLabel") then 
+							Value:Tween(nil, {TextTransparency = 0})
+						end
+					end
+				end
+			end
+
+			function Slider:SetVisible(Bool)
+				Items["Slider"].Instance.Visible = Bool
+			end
+
+			function Slider:SetSuffix(Suffix)
+				Suffix = tostring(Suffix)
+
+				Data.Suffix = Suffix
+			end
+
+			local SearchData = {
+				Name = Data.Name,
+				Item = Items["Slider"]
+			}
+
+			local PageSearchData = Library.SearchItems[Data.Page]
+
+			if not PageSearchData then 
+				return 
+			end
+
+			TableInsert(PageSearchData, SearchData)
+
+			Items["RealSlider"]:Connect("InputBegan", function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
+					Slider.Sliding = true 
+
+					local SizeX = (Input.Position.X - Items["RealSlider"].Instance.AbsolutePosition.X) / Items["RealSlider"].Instance.AbsoluteSize.X
+					local Value = ((Data.Max - Data.Min) * SizeX) + Data.Min
+
+					Slider:Set(Value)
+
+					Input.Changed:Connect(function()
+						if Input.UserInputState == Enum.UserInputState.End then
+							Slider.Sliding = false
+						end
+					end)
+				end
+			end)
+
+			Library:Connect(UserInputService.InputChanged, function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseMovement or Input.UserInputType == Enum.UserInputType.Touch then
+					if Slider.Sliding then
+						local SizeX = (Input.Position.X - Items["RealSlider"].Instance.AbsolutePosition.X) / Items["RealSlider"].Instance.AbsoluteSize.X
+						local Value = ((Data.Max - Data.Min) * SizeX) + Data.Min
+
+						Slider:Set(Value)
+					end
+				end
+			end)
+
+			if Data.Disabled then 
+				Slider:SetDisabled(Data.Disabled)
+			end
+
+			if Data.Default then 
+				Slider:Set(Data.Default)
+			end
+
+			Library.SetFlags[Slider.Flag] = function(Value)
+				Slider:Set(Value)
+			end
+
+			return Slider, Items 
+		end
+
+		Components.Dropdown = function(Data)
+			local Dropdown = {
+				Value = { },
+				Flag = Data.Flag,
+				IsOpen = false,
+				Disabled = false,
+				OnChanged = nil,
+				Options = { }
+			}
+
+			local Items = { } do
+				Items["Dropdown"] = Instances:Create("Frame", {
+					Parent = Data.Parent.Instance,
+					Name = "\0",
+					BackgroundTransparency = 1,
+					Size = UDim2New(1, 0, 0, 25),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Items["Text"] = Instances:Create("TextLabel", {
+					Parent = Items["Dropdown"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = Data.Name,
+					AutomaticSize = Enum.AutomaticSize.X,
+					AnchorPoint = Vector2New(0, 0.5),
+					Size = UDim2New(0, 0, 0, 15),
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, 0, 0.5, 0),
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+				Items["RealDropdown"] = Instances:Create("TextButton", {
+					Parent = Items["Dropdown"].Instance,
+					Text = "",
+					AutoButtonColor = false,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					AnchorPoint = Vector2New(1, 0),
+					Position = UDim2New(1, 0, 0, 0),
+					Size = UDim2New(0, not IsMobile and 135 or 75, 0, 25),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(36, 32, 39)
+				})  Items["RealDropdown"]:AddToTheme({BackgroundColor3 = "Element"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["RealDropdown"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Instances:Create("UIGradient", {
+					Parent = Items["RealDropdown"].Instance,
+					Name = "\0",
+					Rotation = 90,
+					Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(216, 216, 216))}
+				}):AddToTheme({Color = function()
+					return RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, Library.Theme["Gradient"])}
+				end})
+
+				Items["Value"] = Instances:Create("TextLabel", {
+					Parent = Items["RealDropdown"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "--",
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					Size = UDim2New(1, -25, 0, 15),
+					AnchorPoint = Vector2New(0, 0.5),
+					Position = UDim2New(0, 8, 0.5, 0),
+					BackgroundTransparency = 1,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Value"]:AddToTheme({TextColor3 = "Text"})
+
+				Items["Icon"] = Instances:Create("ImageLabel", {
+					Parent = Items["RealDropdown"].Instance,
+					Name = "\0",
+					ImageColor3 = FromRGB(232, 186, 248),
+					ScaleType = Enum.ScaleType.Fit,
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(0, 25, 0, 25),
+					AnchorPoint = Vector2New(1, 0.5),
+					Image = "rbxassetid://96215562143920",
+					BackgroundTransparency = 1,
+					Position = UDim2New(1, -1, 0.5, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Icon"]:AddToTheme({ImageColor3 = "Accent"})
+
+				Items["OptionHolder"] = Instances:Create("ScrollingFrame", {
+					Parent = Library.Holder.Instance,
+					Name = "\0",
+					Visible = false,
+					Active = true,
+					AutomaticCanvasSize = Enum.AutomaticSize.Y,
+					AnchorPoint = Vector2New(0, 0),
+					ZIndex = 12,
+					BorderSizePixel = 0,
+					CanvasSize = UDim2New(0, 0, 0, 0),
+					ScrollBarImageColor3 = FromRGB(232, 186, 248),
+					MidImage = "rbxassetid://128693616966482",
+					BorderColor3 = FromRGB(0, 0, 0),
+					ScrollBarThickness = 1,
+					TopImage = "rbxassetid://128693616966482",
+					Size = UDim2New(0, 135, 0, 125),
+					BottomImage = "rbxassetid://128693616966482",
+					Position = UDim2New(0, Items["RealDropdown"].Instance.AbsolutePosition.X, 0, Items["RealDropdown"].Instance.AbsolutePosition.Y + 30),
+					BackgroundColor3 = FromRGB(15, 12, 16)
+				})  Items["OptionHolder"]:AddToTheme({ScrollBarImageColor3 = "Accent", BackgroundColor3 = "Background"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["OptionHolder"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Instances:Create("UIPadding", {
+					Parent = Items["OptionHolder"].Instance,
+					Name = "\0",
+					PaddingTop = UDimNew(0, 5),
+					PaddingBottom = UDimNew(0, 8),
+					PaddingRight = UDimNew(0, 5),
+					PaddingLeft = UDimNew(0, 5)
+				})
+
+				Instances:Create("UIListLayout", {
+					Parent = Items["OptionHolder"].Instance,
+					Name = "\0",
+					Padding = UDimNew(0, 5),
+					SortOrder = Enum.SortOrder.LayoutOrder
+				})
+			end
+
+			function Dropdown:Set(Option)
+				if Data.Multi then
+					if type(Option) ~= "table" then
+						return
+					end
+
+					self.Value = Option
+					Library.Flags[self.Flag] = Option
+
+					for Index, Value in Option do
+						local OptionData = self.Options[Value]
+
+						if not OptionData then
+							continue
+						end
+
+						OptionData.Selected = true
+						OptionData:Toggle("Active")
+					end
+
+					local TextToDisplay = #self.Value == 0 and "--" or TableConcat(self.Value, ", ")
+					Items["Value"].Instance.Text = TextToDisplay
+				else
+					local OptionData = self.Options[Option]
+
+					if not OptionData then
+						return
+					end
+
+					for Index, Value in self.Options do 
+						if Value ~= OptionData then 
+							Value.Selected = false
+							Value:Toggle("Inactive")
+						else
+							Value.Selected = true
+							Value:Toggle("Active")
+						end
+					end
+
+					self.Value = OptionData.Name
+					Library.Flags[self.Flag] = OptionData.Name
+
+					Items["Value"].Instance.Text = OptionData.Name 
+				end
+
+				if Data.Callback then
+					Library:SafeCall(Data.Callback, self.Value)
+				end
+
+				if self.OnChanged then 
+					self.OnChanged(self.Value)
+				end
+			end
+
+			function Dropdown:Get()
+				return self.Value
+			end
+
+			function Dropdown:Add(Option, Icon)
+				local OptionButton = Instances:Create(Data.IsLabelDropdown and "TextLabel" or "TextButton", {
+					Parent = Items["OptionHolder"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(0, 0, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "",
+					BackgroundTransparency = 1,
+					BorderSizePixel = 0,
+					Size = UDim2New(1, 0, 0, 25),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(22, 20, 24)
+				})  OptionButton:AddToTheme({BackgroundColor3 = "Inline"})
+
+				if not Data.IsLabelDropdown then
+					OptionButton.Instance.AutoButtonColor = false
+				end
+
+				Instances:Create("UICorner", {
+					Parent = OptionButton.Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				local OptionText = Instances:Create("TextLabel", {
+					Parent = OptionButton.Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					TextTransparency = 0.4,
+					Text = Option,
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(1, -15, 1, 0),
+					Position = UDim2New(0, Icon and 32 or 4, 0, 0),
+					BackgroundTransparency = 1,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  OptionText:AddToTheme({TextColor3 = "Text"})
+
+				if Icon then
+					local OptionIcon = Instances:Create("ImageLabel", {
+						Parent = OptionButton.Instance,
+						Name = "\0",
+						BorderColor3 = FromRGB(0, 0, 0),
+						Size = UDim2New(0, 16, 0, 16),
+						AnchorPoint = Vector2New(0, 0.5),
+						Image = "rbxassetid://"..Icon,
+						BackgroundTransparency = 1,
+						Position = UDim2New(0, 8, 0.5, 0),
+						ZIndex = 2,
+						BorderSizePixel = 0,
+						BackgroundColor3 = FromRGB(255, 255, 255)
+					})
+				end
+
+				local OptionData = {
+					Selected = false,
+					Name = Option,
+					Text = OptionText,
+					Button = OptionButton,
+				}
+
+				function OptionData:Toggle(State)
+					if State == "Active" then
+						OptionData.Button:Tween(nil, {BackgroundTransparency = 0})
+						OptionData.Text:Tween(nil, {TextTransparency = 0, Position = UDim2New(0, not Icon and 8 or 32, 0, 0)})
+					else
+						OptionData.Button:Tween(nil, {BackgroundTransparency = 1})
+						OptionData.Text:Tween(nil, {TextTransparency = 0.4, Position = UDim2New(0, not Icon and 4 or 32, 0, 0)})
+					end
+				end
+
+				function OptionData:Set()
+					if Dropdown.Disabled then
+						return
+					end
+
+					self.Selected = not self.Selected
+
+					if Data.Multi then 
+						local Index = TableFind(Dropdown.Value, self.Name)
+
+						if Index then 
+							TableRemove(Dropdown.Value, Index)
+						else
+							TableInsert(Dropdown.Value, self.Name)
+						end
+
+						Library.Flags[Dropdown.Flag] = Dropdown.Value
+
+						self:Toggle(Index and "Inactive" or "Active")
+
+						local TextToDisplay = #Dropdown.Value == 0 and "--" or TableConcat(Dropdown.Value, ", ")
+						Items["Value"].Instance.Text = TextToDisplay
+					else
+						if self.Selected then 
+							for Index, Value in Dropdown.Options do 
+								if Value ~= self then 
+									Value.Selected = false
+									Value:Toggle("Inactive")
+								end
+							end
+
+							self:Toggle("Active")
+
+							Library.Flags[Dropdown.Flag] = self.Name
+							Dropdown.Value = self.Name
+
+							Items["Value"].Instance.Text = self.Name
+						else
+							self:Toggle("Inactive")
+
+							Library.Flags[Dropdown.Flag] = nil
+							Dropdown.Value = nil
+
+							Items["Value"].Instance.Text = "--"
+						end
+					end
+
+					if Data.Callback then 
+						Library:SafeCall(Data.Callback, Dropdown.Value)
+					end
+
+					if Dropdown.OnChanged then
+						Dropdown.OnChanged(Dropdown.Value)
+					end
+				end
+
+				if not Data.IsLabelDropdown then
+					OptionData.Button:Connect("MouseButton1Down", function()
+						OptionData:Set()
+					end)
+				end
+
+				self.Options[Option] = OptionData
+				return OptionData
+			end
+
+			function Dropdown:Remove(Option)
+				if self.Options[Option] then
+					self.Options[Option].Button:Clean()
+					self.Options[Option] = nil
+				end
+			end
+
+			function Dropdown:Clear()
+				for Index, Value in self.Options do
+					self:Remove(Value.Name)
+				end
+			end
+
+			function Dropdown:Refresh(List)
+				Dropdown:Clear()
+
+				for Index, Value in List do 
+					Dropdown:Add(Value)
+				end
+			end
+
+			function Dropdown:SetMulti(Bool)
+				Data.Multi = Bool
+			end
+
+			function Dropdown:SetText(Text)
+				Items["Text"].Instance.Text = Text
+			end
+
+			function Dropdown:SetDisabled(Bool)
+				self.Disabled = Bool
+
+				if self.Disabled then 
+					Items["Text"]:Tween(nil, {TextTransparency = 0.6})
+					Items["RealDropdown"]:Tween(nil, {BackgroundTransparency = 0.6})
+					Items["Value"]:Tween(nil, {TextTransparency = 0.6})
+					Items["Icon"]:Tween(nil, {ImageTransparency = 0.6})
+
+					self:SetOpen(false)
+				else
+					Items["Text"]:Tween(nil, {TextTransparency = 0})
+					Items["RealDropdown"]:Tween(nil, {BackgroundTransparency = 0})
+					Items["Value"]:Tween(nil, {TextTransparency = 0})
+					Items["Icon"]:Tween(nil, {ImageTransparency = 0})
+				end
+			end
+
+
+
+			local Debounce = false
+			local RenderStepped
+
+			function Dropdown:SetOpen(Bool)
+
+				if not self or not Items or not Items["OptionHolder"] or not Items["OptionHolder"].Instance then
+					self.IsOpen = false
+					return
+				end
+				if Debounce then return end
+
+				self.IsOpen = not not Bool
+				Debounce = true
+
+				local holder = Items["OptionHolder"].Instance
+				local icon   = Items["Icon"]
+				local btn    = Items["RealDropdown"] and Items["RealDropdown"].Instance
+
+				if self.IsOpen then
+					holder.Visible = true
+					if icon and icon.Tween then icon:Tween(nil, {Rotation = -90}) end
+
+					RenderStepped = RunService.RenderStepped:Connect(function()
+
+						if holder and holder.Parent and btn then
+							holder.Position = UDim2New(0, btn.AbsolutePosition.X, 0, btn.AbsolutePosition.Y + 30)
+						end
+					end)
+
+
+					for _, v in pairs(Library.OpenFrames) do
+						if v ~= self and v.Options and type(v.SetOpen) == "function" then
+							pcall(v.SetOpen, v, false)
+						end
+					end
+					Library.OpenFrames[self] = self
+				else
+					if icon and icon.Tween then icon:Tween(nil, {Rotation = 0}) end
+					if Library.OpenFrames[self] then Library.OpenFrames[self] = nil end
+					if RenderStepped then RenderStepped:Disconnect(); RenderStepped = nil end
+				end
+
+
+				if not holder or not holder.Parent then
+					Debounce = false
+					return
+				end
+
+				local Descendants = holder:GetDescendants()
+				table.insert(Descendants, holder)
+
+				local NewTween
+				for _, Object in ipairs(Descendants) do
+					local TransparencyProperty = Tween:GetProperty(Object)
+					if TransparencyProperty and not string.find(Object.ClassName, "UI") then
+						Object.ZIndex = self.IsOpen and 1000 or 0
+						if type(TransparencyProperty) == "table" then
+							for _, Property in ipairs(TransparencyProperty) do
+								NewTween = Tween:FadeItem(Object, Property, self.IsOpen, Data.Window.FadeSpeed)
+							end
+						else
+							NewTween = Tween:FadeItem(Object, TransparencyProperty, self.IsOpen, Data.Window.FadeSpeed)
+						end
+					end
+				end
+
+
+				if NewTween and NewTween.Tween then
+					Library:Connect(NewTween.Tween.Completed, function()
+						Debounce = false
+						if holder and holder.Parent then
+							holder.Visible = self.IsOpen
+						end
+					end)
+				else
+					Debounce = false
+					if holder and holder.Parent then
+						holder.Visible = self.IsOpen
+					end
+				end
+			end
+
+
+			function Dropdown:SetVisible(Bool)
+				Items["Dropdown"].Instance.Visible = Bool
+			end
+
+			local SearchData = {
+				Name = Data.Name,
+				Item = Items["Dropdown"]
+			}
+
+			local PageSearchData = Library.SearchItems[Data.Page]
+
+			if not PageSearchData then 
+				return 
+			end
+
+			TableInsert(PageSearchData, SearchData)
+
+			Items["RealDropdown"]:Connect("MouseButton1Down", function()
+				if not Dropdown.Disabled then
+					Dropdown:SetOpen(not Dropdown.IsOpen)
+				end
+			end)
+
+			Library:Connect(UserInputService.InputBegan, function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 then
+					if Library:IsMouseOverFrame(Items["OptionHolder"]) then
+						return
+					end
+
+					if Debounce then 
+						return
+					end
+
+					Dropdown:SetOpen(false)
+				end
+			end)
+
+			if Data.Disabled then 
+				Dropdown:SetDisabled(Data.Disabled)
+			end
+
+			for Index, Value in Data.Items do 
+				Dropdown:Add(Value)
+			end
+
+			if Data.Default then 
+				Dropdown:Set(Data.Default)
+			end
+
+			Library.SetFlags[Dropdown.Flag] = function(Value)
+				Dropdown:Set(Value)
+			end
+
+			return Dropdown, Items 
+		end
+
+		Components.ToggleDropdown = function(Data)
+			local Dropdown = {
+				Value = { },
+				Flag = Data.Flag,
+				IsOpen = false,
+				Disabled = false,
+				OnChanged = nil,
+				Options = { }
+			}
+
+			local Items = { } do
+				Items["Dropdown"] = Instances:Create("Frame", {
+					Parent = Data.Parent.Instance,
+					Name = "\0",
+					BackgroundTransparency = 1,
+					Size = UDim2New(1, 0, 0, 25),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Items["Text"] = Instances:Create("TextLabel", {
+					Parent = Items["Dropdown"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = Data.Name,
+					AutomaticSize = Enum.AutomaticSize.X,
+					AnchorPoint = Vector2New(0, 0.5),
+					Size = UDim2New(0, 0, 0, 15),
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, 0, 0.5, 0),
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+				Items["RealDropdown"] = Instances:Create("TextButton", {
+					Parent = Items["Dropdown"].Instance,
+					Text = "",
+					AutoButtonColor = false,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					AnchorPoint = Vector2New(1, 0),
+					Position = UDim2New(1, 0, 0, 0),
+					Size = UDim2New(0, not IsMobile and 135 or 75, 0, 25),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(36, 32, 39)
+				})  Items["RealDropdown"]:AddToTheme({BackgroundColor3 = "Element"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["RealDropdown"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Instances:Create("UIGradient", {
+					Parent = Items["RealDropdown"].Instance,
+					Name = "\0",
+					Rotation = 90,
+					Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(216, 216, 216))}
+				}):AddToTheme({Color = function()
+					return RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, Library.Theme["Gradient"])}
+				end})
+
+				Items["Value"] = Instances:Create("TextLabel", {
+					Parent = Items["RealDropdown"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "--",
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					Size = UDim2New(1, -25, 0, 15),
+					AnchorPoint = Vector2New(0, 0.5),
+					Position = UDim2New(0, 8, 0.5, 0),
+					BackgroundTransparency = 1,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Value"]:AddToTheme({TextColor3 = "Text"})
+
+				Items["Icon"] = Instances:Create("ImageLabel", {
+					Parent = Items["RealDropdown"].Instance,
+					Name = "\0",
+					ImageColor3 = FromRGB(232, 186, 248),
+					ScaleType = Enum.ScaleType.Fit,
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(0, 25, 0, 25),
+					AnchorPoint = Vector2New(1, 0.5),
+					Image = "rbxassetid://96215562143920",
+					BackgroundTransparency = 1,
+					Position = UDim2New(1, -1, 0.5, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Icon"]:AddToTheme({ImageColor3 = "Accent"})
+
+				Items["OptionHolder"] = Instances:Create("ScrollingFrame", {
+					Parent = Library.Holder.Instance,
+					Name = "\0",
+					Visible = false,
+					Active = true,
+					AutomaticCanvasSize = Enum.AutomaticSize.Y,
+					AnchorPoint = Vector2New(0, 0),
+					ZIndex = 12,
+					BorderSizePixel = 0,
+					CanvasSize = UDim2New(0, 0, 0, 0),
+					ScrollBarImageColor3 = FromRGB(232, 186, 248),
+					MidImage = "rbxassetid://128693616966482",
+					BorderColor3 = FromRGB(0, 0, 0),
+					ScrollBarThickness = 1,
+					TopImage = "rbxassetid://128693616966482",
+					Size = UDim2New(0, 135, 0, 125),
+					BottomImage = "rbxassetid://128693616966482",
+					Position = UDim2New(0, Items["RealDropdown"].Instance.AbsolutePosition.X, 0, Items["RealDropdown"].Instance.AbsolutePosition.Y + 30),
+					BackgroundColor3 = FromRGB(15, 12, 16)
+				})  Items["OptionHolder"]:AddToTheme({ScrollBarImageColor3 = "Accent", BackgroundColor3 = "Background"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["OptionHolder"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Instances:Create("UIPadding", {
+					Parent = Items["OptionHolder"].Instance,
+					Name = "\0",
+					PaddingTop = UDimNew(0, 5),
+					PaddingBottom = UDimNew(0, 8),
+					PaddingRight = UDimNew(0, 5),
+					PaddingLeft = UDimNew(0, 5)
+				})
+
+				Instances:Create("UIListLayout", {
+					Parent = Items["OptionHolder"].Instance,
+					Name = "\0",
+					Padding = UDimNew(0, 0),
+					SortOrder = Enum.SortOrder.LayoutOrder
+				})
+			end
+
+			function Dropdown:Set(Option)
+				if Data.Multi then
+					if type(Option) ~= "table" then
+						return
+					end
+
+					self.Value = Option
+					Library.Flags[self.Flag] = Option
+
+					for Index, Value in Option do
+						local OptionData = self.Options[Value]
+
+						if not OptionData then
+							continue
+						end
+
+						OptionData.Selected = true
+						OptionData:Toggle("Active")
+					end
+
+					local TextToDisplay = #self.Value == 0 and "--" or TableConcat(self.Value, ", ")
+					Items["Value"].Instance.Text = TextToDisplay
+				else
+					local OptionData = self.Options[Option]
+
+					if not OptionData then
+						return
+					end
+
+					for Index, Value in self.Options do 
+						if Value ~= OptionData then 
+							Value.Selected = false
+							Value:Toggle("Inactive")
+						else
+							Value.Selected = true
+							Value:Toggle("Active")
+						end
+					end
+
+					self.Value = OptionData.Name
+					Library.Flags[self.Flag] = OptionData.Name
+
+					Items["Value"].Instance.Text = OptionData.Name 
+				end
+
+				if Data.Callback then
+					Library:SafeCall(Data.Callback, self.Value)
+				end
+
+				if self.OnChanged then 
+					self.OnChanged(self.Value)
+				end
+			end
+
+			function Dropdown:Get()
+				return self.Value
+			end
+
+			function Dropdown:Add(Option, Icon)
+				local OptionButton = Instances:Create("TextButton", {
+					Parent = Items["OptionHolder"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(0, 0, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "",
+					AutoButtonColor = false,
+					BackgroundTransparency = 1,
+					BorderSizePixel = 0,
+					Size = UDim2New(1, 0, 0, 25),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(22, 20, 24)
+				})  OptionButton:AddToTheme({BackgroundColor3 = "Inline"})
+
+				Instances:Create("UICorner", {
+					Parent = OptionButton.Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				local OptionText = Instances:Create("TextLabel", {
+					Parent = OptionButton.Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					TextTransparency = 0.4,
+					Text = Option,
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(1, -15, 1, 0),
+					Position = UDim2New(0, not Icon and 4 or 32, 0, 0),
+					BackgroundTransparency = 1,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  OptionText:AddToTheme({TextColor3 = "Text"})
+
+				local OptionIndicator = Instances:Create("Frame", {
+					Parent = OptionButton.Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					AnchorPoint = Vector2New(1, 0.5),
+					Position = UDim2New(1, 0, 0.5, 0),
+					Size = UDim2New(0, 18, 0, 18),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(36, 32, 39)
+				})  OptionIndicator:AddToTheme({BackgroundColor3 = "Element"})
+
+				Instances:Create("UICorner", {
+					Parent = OptionIndicator.Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Instances:Create("UIGradient", {
+					Parent = OptionIndicator.Instance,
+					Name = "\0",
+					Rotation = 90,
+					Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(216, 216, 216))}
+				}):AddToTheme({Color = function()
+					return RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, Library.Theme["Gradient"])}
+				end})
+
+				local OptionCheck = Instances:Create("ImageLabel", {
+					Parent = OptionIndicator.Instance,
+					Name = "\0",
+					ImageColor3 = FromRGB(0, 0, 0),
+					ScaleType = Enum.ScaleType.Fit,
+					ImageTransparency = 1,
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(1, -2, 1, -2),
+					AnchorPoint = Vector2New(0.5, 0.5),
+					Image = "rbxassetid://116339777575852",
+					BackgroundTransparency = 1,
+					Position = UDim2New(0.5, 0, 0.5, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				if Icon then
+					local OptionIcon = Instances:Create("ImageLabel", {
+						Parent = OptionButton.Instance,
+						Name = "\0",
+						BorderColor3 = FromRGB(0, 0, 0),
+						Size = UDim2New(0, 16, 0, 16),
+						AnchorPoint = Vector2New(0, 0.5),
+						Image = "rbxassetid://"..Icon,
+						BackgroundTransparency = 1,
+						Position = UDim2New(0, 8, 0.5, 0),
+						ZIndex = 2,
+						BorderSizePixel = 0,
+						BackgroundColor3 = FromRGB(255, 255, 255)
+					})
+				end
+
+				local OptionData = {
+					Selected = false,
+					Name = Option,
+					Text = OptionText,
+					Button = OptionButton,
+
+					Indicator = OptionIndicator,
+					CheckImage = OptionCheck
+				}
+
+				function OptionData:Toggle(State)
+					if State == "Active" then
+						OptionData.Text:Tween(nil, {TextTransparency = 0})
+
+						OptionData.Indicator:ChangeItemTheme({BackgroundColor3 = "Accent"})
+						OptionData.Indicator:Tween(nil, {BackgroundColor3 = Library.Theme.Accent})
+						OptionData.CheckImage:Tween(nil, {ImageTransparency = 0})
+					else
+						OptionData.Text:Tween(nil, {TextTransparency = 0.4})
+
+						OptionData.Indicator:ChangeItemTheme({BackgroundColor3 = "Element"})
+						OptionData.Indicator:Tween(nil, {BackgroundColor3 = Library.Theme.Element})
+						OptionData.CheckImage:Tween(nil, {ImageTransparency = 1})
+					end
+				end
+
+				function OptionData:Set()
+					if Dropdown.Disabled then
+						return
+					end
+
+					self.Selected = not self.Selected
+
+					if Data.Multi then 
+						local Index = TableFind(Dropdown.Value, self.Name)
+
+						if Index then 
+							TableRemove(Dropdown.Value, Index)
+						else
+							TableInsert(Dropdown.Value, self.Name)
+						end
+
+						Library.Flags[Dropdown.Flag] = Dropdown.Value
+
+						self:Toggle(Index and "Inactive" or "Active")
+
+						local TextToDisplay = #Dropdown.Value == 0 and "--" or TableConcat(Dropdown.Value, ", ")
+						Items["Value"].Instance.Text = TextToDisplay
+					else
+						if self.Selected then 
+							for Index, Value in Dropdown.Options do 
+								if Value ~= self then 
+									Value.Selected = false
+									Value:Toggle("Inactive")
+								end
+							end
+
+							self:Toggle("Active")
+
+							Library.Flags[Dropdown.Flag] = self.Name
+							Dropdown.Value = self.Name
+
+							Items["Value"].Instance.Text = self.Name
+						else
+							self:Toggle("Inactive")
+
+							Library.Flags[Dropdown.Flag] = nil
+							Dropdown.Value = nil
+
+							Items["Value"].Instance.Text = "--"
+						end
+					end
+
+					if Data.Callback then 
+						Library:SafeCall(Data.Callback, Dropdown.Value)
+					end
+
+					if Dropdown.OnChanged then
+						Dropdown.OnChanged(Dropdown.Value)
+					end
+				end
+
+				OptionData.Button:Connect("MouseButton1Down", function()
+					OptionData:Set()
+				end)
+
+				self.Options[Option] = OptionData
+				return OptionData
+			end
+
+			function Dropdown:Remove(Option)
+				if self.Options[Option] then
+					self.Options[Option].Button:Clean()
+					self.Options[Option] = nil
+				end
+			end
+
+			function Dropdown:Clear()
+				for Index, Value in self.Options do
+					self:Remove(Value.Name)
+				end
+			end
+
+			function Dropdown:Refresh(List)
+				Dropdown:Clear()
+
+				for Index, Value in List do 
+					Dropdown:Add(Value)
+				end
+			end
+
+			function Dropdown:SetMulti(Bool)
+				Data.Multi = Bool
+			end
+
+			function Dropdown:SetText(Text)
+				Items["Text"].Instance.Text = Text
+			end
+
+			function Dropdown:SetDisabled(Bool)
+				self.Disabled = Bool
+
+				if self.Disabled then 
+					Items["Text"]:Tween(nil, {TextTransparency = 0.6})
+					Items["RealDropdown"]:Tween(nil, {BackgroundTransparency = 0.6})
+					Items["Value"]:Tween(nil, {TextTransparency = 0.6})
+					Items["Icon"]:Tween(nil, {ImageTransparency = 0.6})
+
+					self:SetOpen(false)
+				else
+					Items["Text"]:Tween(nil, {TextTransparency = 0})
+					Items["RealDropdown"]:Tween(nil, {BackgroundTransparency = 0})
+					Items["Value"]:Tween(nil, {TextTransparency = 0})
+					Items["Icon"]:Tween(nil, {ImageTransparency = 0})
+				end
+			end
+
+			local Debounce = false 
+			local RenderStepped
+
+			function Dropdown:SetOpen(Bool)
+				if Debounce then 
+					return 
+				end
+
+				self.IsOpen = Bool
+
+				Debounce = true
+
+				if self.IsOpen then 
+					Items["OptionHolder"].Instance.Visible = true 
+					Items["Icon"]:Tween(nil, {Rotation = -90})
+
+					RenderStepped = RunService.RenderStepped:Connect(function()
+						Items["OptionHolder"].Instance.Position = UDim2New(0, Items["RealDropdown"].Instance.AbsolutePosition.X, 0, Items["RealDropdown"].Instance.AbsolutePosition.Y + 30)
+					end)
+
+					for Index, Value in Library.OpenFrames do 
+						if Value ~= self and Value.Options then
+							Value:SetOpen(false)
+						end
+					end
+
+					Library.OpenFrames[self] = self
+				else
+					Items["Icon"]:Tween(nil, {Rotation = 0})
+
+					if Library.OpenFrames[self] then 
+						Library.OpenFrames[self] = nil
+					end
+
+					if RenderStepped then 
+						RenderStepped:Disconnect()
+						RenderStepped = nil
+					end
+				end
+
+				local Descendants = Items["OptionHolder"].Instance:GetDescendants()
+				TableInsert(Descendants, Items["OptionHolder"].Instance)
+
+				local NewTween
+
+				for _, Object in Descendants do 
+					local TransparencyProperty = Tween:GetProperty(Object)
+
+					if not TransparencyProperty then 
+						continue
+					end
+
+					if StringFind(Object.ClassName, "UI") then
+						continue
+					end
+
+					Object.ZIndex = self.IsOpen and 16 or 0
+
+					if type(TransparencyProperty) == "table" then 
+						for _, Property in TransparencyProperty do 
+							NewTween = Tween:FadeItem(Object, Property, self.IsOpen, Data.Window.FadeSpeed)
+						end
+					else
+						NewTween = Tween:FadeItem(Object, TransparencyProperty, self.IsOpen, Data.Window.FadeSpeed)
+					end
+				end
+
+				Library:Connect(NewTween.Tween.Completed, function()
+					Debounce = false
+					Items["OptionHolder"].Instance.Visible = self.IsOpen
+				end)
+			end
+
+			function Dropdown:SetVisible(Bool)
+				Items["Dropdown"].Instance.Visible = Bool
+			end
+
+			local SearchData = {
+				Name = Data.Name,
+				Item = Items["Dropdown"]
+			}
+
+			local PageSearchData = Library.SearchItems[Data.Page]
+
+			if not PageSearchData then 
+				return 
+			end
+
+			TableInsert(PageSearchData, SearchData)
+
+			Items["RealDropdown"]:Connect("MouseButton1Down", function()
+				if not Dropdown.Disabled then
+					Dropdown:SetOpen(not Dropdown.IsOpen)
+				end
+			end)
+
+			Library:Connect(UserInputService.InputBegan, function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 then
+					if Library:IsMouseOverFrame(Items["OptionHolder"]) then
+						return
+					end
+
+					if Debounce then 
+						return
+					end
+
+					Dropdown:SetOpen(false)
+				end
+			end)
+
+			if Data.Disabled then 
+				Dropdown:SetDisabled(Data.Disabled)
+			end
+
+			if Data.Default then 
+				Dropdown:Set(Data.Default)
+			end
+
+			for Index, Value in Data.Items do 
+				Dropdown:Add(Value)
+			end
+
+			Library.SetFlags[Dropdown.Flag] = function(Value)
+				Dropdown:Set(Value)
+			end
+
+			return Dropdown, Items 
+		end
+
+		Components.Colorpicker = function(Data)
+			local Colorpicker = {
+				IsOpen = false,
+
+				Color = FromRGB(0, 0, 0),
+				HexValue = "000000",
+				Alpha = 0,
+
+				Hue = 0,
+				Saturation = 0,
+				Value = 0,
+
+				Flag = Data.Flag,
+				Disabled = false,
+				OnChanged = nil
+			}
+
+			local AnimationsDropdown 
+			local AnimationsDropdownItems
+
+			local HSVTextbox 
+			local HSVTextboxItems
+
+			Library.Flags[Colorpicker.Flag] = { }
+
+			local Items = { } do
+				Items["ColorpickerButton"] = Instances:Create("TextButton", {
+					Parent = Data.Parent.Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(0, 0, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "",
+					AutoButtonColor = false,
+					AnchorPoint = Vector2New(1, 0),
+					BorderSizePixel = 0,
+					Position = UDim2New(1, 0, 0, 0),
+					Size = UDim2New(0, 20, 0, 20),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 215, 160)
+				})
+
+				Instances:Create("UIGradient", {
+					Parent = Items["ColorpickerButton"].Instance,
+					Name = "\0",
+					Rotation = 90,
+					Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(216, 216, 216))}
+				}):AddToTheme({Color = function()
+					return RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, Library.Theme["Gradient"])}
+				end})
+
+				Instances:Create("UICorner", {
+					Parent = Items["ColorpickerButton"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["ColorpickerWindow"] = Instances:Create("Frame", {
+					Parent = Library.Holder.Instance,
+					Name = "\0",
+					BackgroundTransparency = 0.30000001192092896,
+					Position = UDim2New(0, Items["ColorpickerButton"].Instance.AbsolutePosition.X + 50, 0, Items["ColorpickerButton"].Instance.AbsolutePosition.Y + 26),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(0, 218, 0, 275),
+					Visible = false,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(15, 12, 16)
+				})  Items["ColorpickerWindow"]:AddToTheme({BackgroundColor3 = "Background"})
+
+				Items["ColorpickerWindow"]:MakeDraggable()
+				Items["ColorpickerWindow"]:MakeResizeable(Vector2New(200, 200), Vector2New(9999, 9999))
+
+				Instances:Create("UICorner", {
+					Parent = Items["ColorpickerWindow"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["Hue"] = Instances:Create("ImageButton", {
+					Parent = Items["ColorpickerWindow"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(1, -16, 0, 18),
+					AutoButtonColor = false,
+					AnchorPoint = Vector2New(0, 1),
+					Image = Library:GetImage("Hue"),
+					Position = UDim2New(0, 8, 1, -75),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Hue"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["HueDragger"] = Instances:Create("Frame", {
+					Parent = Items["Hue"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					AnchorPoint = Vector2New(0, 0.5),
+					Position = UDim2New(0, 12, 0.5, 0),
+					Size = UDim2New(0, 2, 1, -10),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UIStroke", {
+					Parent = Items["HueDragger"].Instance,
+					Name = "\0",
+					Thickness = 1.2000000476837158,
+					ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["HueDragger"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(1, 0)
+				})
+
+				Items["Alpha"] = Instances:Create("TextButton", {
+					Parent = Items["ColorpickerWindow"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(0, 0, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "",
+					AutoButtonColor = false,
+					AnchorPoint = Vector2New(1, 0),
+					BorderSizePixel = 0,
+					Position = UDim2New(1, -8, 0, 8),
+					Size = UDim2New(0, 18, 1, -110),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 215, 160)
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Alpha"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["AlphaDragger"] = Instances:Create("Frame", {
+					Parent = Items["Alpha"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					AnchorPoint = Vector2New(0.5, 0),
+					Position = UDim2New(0.5, 0, 0, 3),
+					Size = UDim2New(1, -10, 0, 2),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UIStroke", {
+					Parent = Items["AlphaDragger"].Instance,
+					Name = "\0",
+					Thickness = 1.2000000476837158,
+					ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["AlphaDragger"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(1, 0)
+				})
+
+				Items["Checkers"] = Instances:Create("ImageLabel", {
+					Parent = Items["Alpha"].Instance,
+					Name = "\0",
+					ScaleType = Enum.ScaleType.Tile,
+					BorderColor3 = FromRGB(0, 0, 0),
+					TileSize = UDim2New(0, 6, 0, 6),
+					Image = Library:GetImage("Checkers"),
+					BackgroundTransparency = 1,
+					Size = UDim2New(1, 0, 1, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UIGradient", {
+					Parent = Items["Checkers"].Instance,
+					Name = "\0",
+					Rotation = 90,
+					Transparency = NumSequence{NumSequenceKeypoint(0, 1), NumSequenceKeypoint(0.37, 0.5), NumSequenceKeypoint(1, 0)}
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Checkers"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["Palette"] = Instances:Create("TextButton", {
+					Parent = Items["ColorpickerWindow"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(0, 0, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "",
+					AutoButtonColor = false,
+					BorderSizePixel = 0,
+					Position = UDim2New(0, 9, 0, 8),
+					Size = UDim2New(1, -44, 1, -110),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 215, 160)
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Palette"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["Saturation"] = Instances:Create("ImageLabel", {
+					Parent = Items["Palette"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					Image = Library:GetImage("Saturation"),
+					BackgroundTransparency = 1,
+					Size = UDim2New(1, 0, 1, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Saturation"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["Value"] = Instances:Create("ImageLabel", {
+					Parent = Items["Palette"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(1, 2, 1, 0),
+					Image = Library:GetImage("Value"),
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, -1, 0, 0),
+					ZIndex = 3,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Value"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["PaletteDragger"] = Instances:Create("Frame", {
+					Parent = Items["Palette"].Instance,
+					Name = "\0",
+					Size = UDim2New(0, 4, 0, 4),
+					Position = UDim2New(0, 5, 0, 5),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["PaletteDragger"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(1, 0)
+				})
+
+				Instances:Create("UIStroke", {
+					Parent = Items["PaletteDragger"].Instance,
+					Name = "\0",
+					Thickness = 1.2000000476837158,
+					ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+				})
+
+				Items["Shadow"] = Instances:Create("ImageLabel", {
+					Parent = Items["ColorpickerWindow"].Instance,
+					Name = "\0",
+					ImageColor3 = FromRGB(0, 0, 0),
+					ImageTransparency = 0.5600000023841858,
+					AnchorPoint = Vector2New(0.5, 0.5),
+					Image = "rbxassetid://112971167999062",
+					ZIndex = -1,
+					BorderSizePixel = 0,
+					SliceCenter = RectNew(Vector2New(112, 112), Vector2New(147, 147)),
+					ScaleType = Enum.ScaleType.Slice,
+					BorderColor3 = FromRGB(0, 0, 0),
+					BackgroundTransparency = 1,
+					Position = UDim2New(0.5, 0, 0.5, 0),
+					SliceScale = 0.6000000238418579,
+					Size = UDim2New(1, 55, 1, 55),
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Shadow"]:AddToTheme({ImageColor3 = "Shadow"})
+
+				AnimationsDropdown, AnimationsDropdownItems = Components.Dropdown({
+					Name = "Animations",
+					Parent = Items["ColorpickerWindow"],
+					Disabled = false,
+					Window = Data.Window,
+					Items = {"Rainbow", "Breathing"},
+					Multi = true,
+					Page = Data.Page,
+					Flag = "AnimationsDropdown"..Colorpicker.Flag,
+					ZIndex = 2,
+				})
+
+				AnimationsDropdownItems["Dropdown"].Instance.AnchorPoint = Vector2New(0, 1)
+				AnimationsDropdownItems["Dropdown"].Instance.Position = UDim2New(0, 8, 1, -38)
+				AnimationsDropdownItems["Dropdown"].Instance.Size = UDim2New(1, -16, 0, 25)
+				AnimationsDropdownItems["OptionHolder"].Instance.Size = UDim2New(0, AnimationsDropdownItems["RealDropdown"].Instance.AbsoluteSize.X, 0, 68)
+
+				HSVTextbox, HSVTextboxItems = Components.Textbox({
+					Name = "",
+					Flag = Library:NextFlag(),
+					Parent = Items["ColorpickerWindow"],
+					Page = Data.Page,
+					Debounce = true,
+					Placeholder = "Enter hex code",
+					Disabled = false
+				})
+
+				HSVTextboxItems["Text"]:Clean()
+				HSVTextboxItems["Background"].Instance.Parent = Items["ColorpickerWindow"].Instance 
+				HSVTextboxItems["Textbox"]:Clean()
+
+				HSVTextboxItems["Background"].Instance.AnchorPoint = Vector2New(0, 1)
+				HSVTextboxItems["Background"].Instance.Position = UDim2New(0, 8, 1, -8)
+				HSVTextboxItems["Background"].Instance.Size = UDim2New(1, -16, 0, 25)
+			end
+
+			local OldColor = Colorpicker.Color
+			local OldAlpha = Colorpicker.Alpha
+
+			AnimationsDropdown.OnChanged = function(Value)
+				if TableFind(Value, "Rainbow") then 
+					OldColor = Colorpicker.Color
+
+					Library:Thread(function()
+						while task.wait() do 
+							local RainbowHue = MathAbs(MathSin(tick() * 0.32))
+							local Color = FromHSV(RainbowHue, 1, 1)
+
+							Colorpicker:Set(Color, Colorpicker.Alpha)
+
+							if not TableFind(Value, "Rainbow") then
+								Colorpicker:Set(OldColor, Colorpicker.Alpha)
+								break
+							end
+						end
+					end)
+				end
+
+				if TableFind(Value, "Breathing") then 
+					Library:Thread(function()
+						OldAlpha = Colorpicker.Alpha
+						while task.wait() do 
+							local AlphaValue = MathAbs(MathSin(tick() * 0.8))
+
+							Colorpicker:Set(Colorpicker.Color, AlphaValue)
+
+							if not TableFind(Value, "Breathing") then
+								Colorpicker:Set(Colorpicker.Color, OldAlpha)
+								break
+							end
+						end
+					end)
+				end
+			end
+
+			HSVTextbox.OnChanged = function(Value)
+				Colorpicker:Set(tostring(Value), Colorpicker.Alpha)
+			end
+
+			local Debounce = false
+
+			local SlidingPallette = false
+			local SlidingHue = false
+			local SlidingAlpha = false
+
+			function Colorpicker:SetOpen(Bool)
+				if Debounce then 
+					return 
+				end
+
+				self.IsOpen = Bool 
+
+				Debounce = true
+
+				if self.IsOpen then 
+					Items["ColorpickerWindow"].Instance.Visible = true
+					Items["ColorpickerWindow"].Instance.Position = UDim2New(0, Items["ColorpickerButton"].Instance.AbsolutePosition.X + 50, 0, Items["ColorpickerButton"].Instance.AbsolutePosition.Y + 26)
+
+					for Index, Value in Library.OpenFrames do 
+						if Value ~= self and Value.Hue then
+							Value:SetOpen(false)
+						end
+					end
+
+					Library.OpenFrames[self] = self
+				else
+					if Library.OpenFrames[self] then 
+						Library.OpenFrames[self] = nil
+					end
+				end
+
+				local Descendants = Items["ColorpickerWindow"].Instance:GetDescendants()
+				TableInsert(Descendants, Items["ColorpickerWindow"].Instance)
+
+				local NewTween
+
+				for _, Object in Descendants do 
+					local TransparencyProperty = Tween:GetProperty(Object)
+
+					if not TransparencyProperty then 
+						continue
+					end
+
+					Items["AlphaDragger"].Instance.ZIndex = self.IsOpen and 999 or 1
+					Items["PaletteDragger"].Instance.ZIndex = self.IsOpen and 999 or 1
+
+					if not StringFind(Object.ClassName, "UI") and not (Object:IsA("ImageLabel") and Object.Image == "rbxassetid://112971167999062") then
+						Object.ZIndex = self.IsOpen and 999 or 1
+					end
+
+					if type(TransparencyProperty) == "table" then 
+						for _, Property in TransparencyProperty do 
+							NewTween = Tween:FadeItem(Object, Property, self.IsOpen, Data.Window.FadeSpeed)
+						end
+					else
+						NewTween = Tween:FadeItem(Object, TransparencyProperty, self.IsOpen, Data.Window.FadeSpeed)
+					end
+				end
+
+				Library:Connect(NewTween.Tween.Completed, function()
+					Debounce = false
+					Items["ColorpickerWindow"].Instance.Visible = self.IsOpen
+				end)
+			end
+
+			function Colorpicker:SlidePalette(Input)
+				if not Input or not SlidingPallette then 
+					return 
+				end
+
+				local ValueX = MathClamp(1 - (Input.Position.X - Items["Palette"].Instance.AbsolutePosition.X) / Items["Palette"].Instance.AbsoluteSize.X, 0, 1)
+				local ValueY = MathClamp(1 - (Input.Position.Y - Items["Palette"].Instance.AbsolutePosition.Y) / Items["Palette"].Instance.AbsoluteSize.Y, 0, 1)
+
+				self.Saturation = ValueX
+				self.Value = ValueY
+
+				local SlideX = MathClamp((Input.Position.X - Items["Palette"].Instance.AbsolutePosition.X) / Items["Palette"].Instance.AbsoluteSize.X, 0, 0.98)
+				local SlideY = MathClamp((Input.Position.Y - Items["Palette"].Instance.AbsolutePosition.Y) / Items["Palette"].Instance.AbsoluteSize.Y, 0, 0.97)
+
+				Items["PaletteDragger"]:Tween(TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Position = UDim2New(SlideX, 0, SlideY, 0)})
+				self:Update()
+			end
+
+			function Colorpicker:SlideHue(Input)
+				if not Input or not SlidingHue then 
+					return 
+				end
+
+				local ValueX = MathClamp((Input.Position.X - Items["Hue"].Instance.AbsolutePosition.X) / Items["Hue"].Instance.AbsoluteSize.X, 0, 1)
+
+				self.Hue = ValueX
+
+				local SlideX = MathClamp((Input.Position.X - Items["Hue"].Instance.AbsolutePosition.X) / Items["Hue"].Instance.AbsoluteSize.X, 0, 0.99)
+
+				Items["HueDragger"]:Tween(TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Position = UDim2New(SlideX, 0, 0.5, 0)})
+				self:Update()
+			end
+
+			function Colorpicker:SlideAlpha(Input)
+				if not Input or not SlidingAlpha then 
+					return 
+				end
+
+				local ValueY = MathClamp((Input.Position.Y - Items["Alpha"].Instance.AbsolutePosition.Y) / Items["Alpha"].Instance.AbsoluteSize.Y, 0, 1)
+
+				self.Alpha = ValueY 
+
+				local SlideY = MathClamp((Input.Position.Y - Items["Alpha"].Instance.AbsolutePosition.Y) / Items["Alpha"].Instance.AbsoluteSize.Y, 0, 0.99)
+
+				Items["AlphaDragger"]:Tween(TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Position = UDim2New(0.5, 0, SlideY, 0)})
+				self:Update(true)
+			end
+
+			function Colorpicker:Update(IsFromAlpha)
+				local Hue, Saturation, Value = self.Hue, self.Saturation, self.Value
+				local Color = FromHSV(Hue, Saturation, Value)
+
+				self.Color = Color
+				self.HexValue = Color:ToHex()
+
+				Library.Flags[self.Flag] = {
+					Alpha = self.Alpha,
+					Color = self.HexValue
+				}
+
+				Items["ColorpickerButton"]:Tween(nil, {BackgroundColor3 = Color})
+				Items["Palette"]:Tween(nil, {BackgroundColor3 = FromHSV(Hue, 1, 1)})
+				HSVTextboxItems["Input"].Instance.Text = "#" .. self.HexValue
+
+				if not IsFromAlpha then 
+					Items["Alpha"]:Tween(nil, {BackgroundColor3 = Color})
+				end
+
+				if Data.Callback then 
+					Library:SafeCall(Data.Callback, Color, self.Alpha)
+				end
+
+				if Colorpicker.OnChanged then 
+					Colorpicker.OnChanged(Color, self.Alpha)
+				end
+			end
+
+			function Colorpicker:Set(Color, Alpha)
+				if type(Color) == "table" then
+					Color = FromRGB(Color[1], Color[2], Color[3])
+					Alpha = Color[4]
+				elseif type(Color) == "string" then
+					Color = FromHex(Color)
+				end 
+
+				self.Hue, self.Saturation, self.Value = Color:ToHSV()
+				self.Alpha = Alpha or 0
+
+				local ColorPositionX = MathClamp(1 - self.Saturation, 0, 0.98)
+				local ColorPositionY = MathClamp(1 - self.Value, 0, 0.97)
+
+				local AlphaPositionY = MathClamp(self.Alpha, 0, 0.99)
+
+				local HuePositionX = MathClamp(self.Hue, 0, 0.99)
+
+				Items["PaletteDragger"]:Tween(TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Position = UDim2New(ColorPositionX, 0, ColorPositionY, 0)})
+				Items["HueDragger"]:Tween(TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Position = UDim2New(HuePositionX, 0, 0.5, 0)})
+				Items["AlphaDragger"]:Tween(TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Position = UDim2New(0.5, 0, AlphaPositionY, 0)})
+				self:Update()
+			end
+
+			Items["ColorpickerButton"]:Connect("MouseButton1Down", function()
+				Colorpicker:SetOpen(not Colorpicker.IsOpen)
+			end)
+
+			Items["Palette"]:Connect("InputBegan", function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
+					SlidingPallette = true
+					Colorpicker:SlidePalette(Input)
+
+					Input.Changed:Connect(function()
+						if Input.UserInputState == Enum.UserInputState.End then 
+							SlidingPallette = false
+						end
+					end)
+				end
+			end)
+
+			Library:Connect(UserInputService.InputBegan, function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 then
+					if Library:IsMouseOverFrame(AnimationsDropdownItems["OptionHolder"]) then
+						return
+					end
+
+					if Library:IsMouseOverFrame(Items["ColorpickerWindow"]) then
+						return
+					end
+
+					if Debounce then 
+						return
+					end
+
+					Colorpicker:SetOpen(false)
+				end
+			end)
+
+			Items["Hue"]:Connect("InputBegan", function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
+					SlidingHue = true
+					Colorpicker:SlideHue(Input)
+
+					Input.Changed:Connect(function()
+						if Input.UserInputState == Enum.UserInputState.End then 
+							SlidingHue = false
+						end
+					end)
+				end
+			end)
+
+			Items["Alpha"]:Connect("InputBegan", function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
+					SlidingAlpha = true
+					Colorpicker:SlideAlpha(Input)
+
+					Input.Changed:Connect(function()
+						if Input.UserInputState == Enum.UserInputState.End then 
+							SlidingAlpha = false
+						end
+					end)
+				end
+			end)
+
+			Library:Connect(UserInputService.InputChanged, function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseMovement or Input.UserInputType == Enum.UserInputType.Touch then
+					if SlidingPallette then
+						Colorpicker:SlidePalette(Input)
+					end
+
+					if SlidingHue then
+						Colorpicker:SlideHue(Input)
+					end
+
+					if SlidingAlpha then
+						Colorpicker:SlideAlpha(Input)
+					end
+				end
+			end)
+
+			if Data.Default then 
+				Colorpicker:Set(Data.Default, Data.Alpha)
+			end
+
+			Library.SetFlags[Colorpicker.Flag] = function(Value, Alpha)
+				Colorpicker:Set(Value, Alpha)
+			end
+
+			return Colorpicker, Items 
+		end
+
+		Components.Keybind = function(Data)
+			local Keybind = {
+				Flag = Data.Flag,
+
+				IsOpen = false,
+
+				Key = nil,
+				Value = "",
+				Mode = "",
+
+				Toggled = false,
+				Picking = false,
+				OnChanged = nil
+			}
+
+			Library.Flags[Keybind.Flag] = { }
+
+			local CalculateCount
+
+			local KeylistItem 
+
+			if Library.KeyList then 
+				KeylistItem = Library.KeyList:Add("", "", "")
+			end
+
+			local Items = { } do
+				Items["KeyButton"] = Instances:Create("TextButton", {
+					Parent = Data.Parent.Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "None",
+					Size = UDim2New(0, 0, 0, 20),
+					AutoButtonColor = false,
+					AnchorPoint = Vector2New(1, 0),
+					AutomaticSize = Enum.AutomaticSize.X,
+					Position = UDim2New(1, 0, 0, 0),
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(15, 12, 16)
+				})  Items["KeyButton"]:AddToTheme({TextColor3 = "Text", BackgroundColor3 = "Background"})
+
+				CalculateCount = function(Index)
+					local MaxButtonsAdded = 5
+
+					local Column = Index % MaxButtonsAdded
+
+					local Offset = Data.IsToggle and 44 or Data.IsCheckbox and 24 or 0
+
+					local ButtonSize = Items["KeyButton"].Instance.AbsoluteSize
+					local Spacing = -6
+
+					local XPosition = (ButtonSize.X + Spacing) * Column - Spacing - ButtonSize.X
+
+					Items["KeyButton"].Instance.Position = UDim2New(1, -XPosition - Offset, 0, 0)
+				end
+
+				CalculateCount(Data.Count)
+
+				Instances:Create("UIPadding", {
+					Parent = Items["KeyButton"].Instance,
+					Name = "\0",
+					PaddingRight = UDimNew(0, 5),
+					PaddingLeft = UDimNew(0, 6)
+				})
+
+				Instances:Create("UICorner", {
+					Parent = Items["KeyButton"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["KeybindWindow"] = Instances:Create("Frame", {
+					Parent = Library.Holder.Instance,
+					Name = "\0",
+					Visible = false,
+					Position = UDim2New(0, Items["KeyButton"].Instance.AbsolutePosition.X, 0, Items["KeyButton"].Instance.AbsolutePosition.Y + 25),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(0, 90, 0, 90),
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(15, 12, 16)
+				})  Items["KeybindWindow"]:AddToTheme({BackgroundColor3 = "Background"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["KeybindWindow"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["Shadow"] = Instances:Create("ImageLabel", {
+					Parent = Items["KeybindWindow"].Instance,
+					Name = "\0",
+					ImageColor3 = FromRGB(0, 0, 0),
+					ImageTransparency = 0.5600000023841858,
+					AnchorPoint = Vector2New(0.5, 0.5),
+					Image = "rbxassetid://112971167999062",
+					ZIndex = -1,
+					BorderSizePixel = 0,
+					SliceCenter = RectNew(Vector2New(112, 112), Vector2New(147, 147)),
+					ScaleType = Enum.ScaleType.Slice,
+					BorderColor3 = FromRGB(0, 0, 0),
+					BackgroundTransparency = 1,
+					Position = UDim2New(0.5, 0, 0.5, 0),
+					SliceScale = 0.6000000238418579,
+					Size = UDim2New(1, 55, 1, 55),
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Shadow"]:AddToTheme({ImageColor3 = "Shadow"})
+
+				Items["Toggle"] = Instances:Create("TextButton", {
+					Parent = Items["KeybindWindow"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(0, 0, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "",
+					AutoButtonColor = false,
+					BorderSizePixel = 0,
+					Position = UDim2New(0, 8, 0, 8),
+					Size = UDim2New(1, -16, 0, 25),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(22, 20, 24)
+				})  Items["Toggle"]:AddToTheme({BackgroundColor3 = "Inline"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Toggle"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["ToggleText"] = Instances:Create("TextLabel", {
+					Parent = Items["Toggle"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "Toggle",
+					BorderSizePixel = 0,
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, 8, 0, 0),
+					Size = UDim2New(1, -15, 1, 0),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["ToggleText"]:AddToTheme({TextColor3 = "Text"})
+
+				Items["Hold"] = Instances:Create("TextButton", {
+					Parent = Items["KeybindWindow"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(0, 0, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "",
+					AutoButtonColor = false,
+					BorderSizePixel = 0,
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, 8, 0, 33),
+					Size = UDim2New(1, -16, 0, 25),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(22, 20, 24)
+				})  Items["Hold"]:AddToTheme({BackgroundColor3 = "Inline"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Hold"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["HoldText"] = Instances:Create("TextLabel", {
+					Parent = Items["Hold"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					TextTransparency = 0.4000000059604645,
+					Text = "Hold",
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(1, -15, 1, 0),
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, 4, 0, 0),
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["HoldText"]:AddToTheme({TextColor3 = "Text"})
+
+				Items["Always"] = Instances:Create("TextButton", {
+					Parent = Items["KeybindWindow"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(0, 0, 0),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = "",
+					AutoButtonColor = false,
+					BorderSizePixel = 0,
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, 8, 0, 58),
+					Size = UDim2New(1, -16, 0, 25),
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(22, 20, 24)
+				})  Items["Always"]:AddToTheme({BackgroundColor3 = "Inline"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Always"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["AlwaysText"] = Instances:Create("TextLabel", {
+					Parent = Items["Always"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					TextTransparency = 0.4000000059604645,
+					Text = "Always",
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(1, -15, 1, 0),
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, 4, 0, 0),
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["AlwaysText"]:AddToTheme({TextColor3 = "Text"})
+			end
+
+			local Modes = {
+				["Toggle"] = {Items["Toggle"], Items["ToggleText"]},
+				["Hold"] = {Items["Hold"], Items["HoldText"]},
+				["Always"] = {Items["Always"], Items["AlwaysText"]}
+			}
+
+			local Update = function()
+				if KeylistItem then 
+					KeylistItem:Set(Keybind.Value, Data.Name, Keybind.Mode)
+					KeylistItem:SetStatus(Keybind.Toggled)
+				end
+			end
+
+			function Keybind:Set(Key)
+				if StringFind(tostring(Key), "Enum") then 
+					self.Key = tostring(Key)
+
+					Key = Key.Name == "Backspace" and "None" or Key.Name
+
+					local KeyString = Keys[self.Key] or StringGSub(Key, "Enum.", "") or "None"
+					local TextToDisplay = StringGSub(StringGSub(KeyString, "KeyCode.", ""), "UserInputType.", "") or "None"
+
+					self.Value = TextToDisplay
+					Items["KeyButton"].Instance.Text = TextToDisplay
+
+					Library.Flags[Data.Flag] = {
+						Mode = self.Mode,
+						Key = self.Key,
+						Toggled = self.Toggled
+					}
+
+					if Data.Callback then 
+						Library:SafeCall(Data.Callback, self.Toggled)
+					end
+
+					if self.OnChanged then 
+						self.OnChanged(self.Toggled)
+					end
+
+					Update()
+				elseif type(Key) == "table" then
+					local RealKey = Key.Key == "Backspace" and "None" or Key.Key
+					self.Key = tostring(Key.Key)
+
+					if Key.Mode then
+						self.Mode = Key.Mode
+						self:SetMode(Key.Mode)
+					else
+						self.Mode = "toggle"
+						self:SetMode("toggle")
+					end
+
+					local KeyString = Keys[self.Key] or StringGSub(tostring(RealKey), "Enum.", "") or RealKey
+					local TextToDisplay = KeyString and StringGSub(StringGSub(KeyString, "KeyCode.", ""), "UserInputType.", "") or "None"
+
+					TextToDisplay = StringGSub(StringGSub(KeyString, "KeyCode.", ""), "UserInputType.", "")
+
+					self.Value = TextToDisplay
+					Items["KeyButton"].Instance.Text = TextToDisplay
+
+					if Data.Callback then 
+						Library:SafeCall(Data.Callback, self.Toggled)
+					end
+
+					if self.OnChanged then 
+						self.OnChanged(self.Toggled, self.Value)
+					end
+
+					Update()
+				elseif TableFind({"toggle", "hold", "always"}, Key) then
+					self.Mode = Key
+					self:SetMode(Keybind.Mode)
+
+					if Data.Callback then 
+						Library:SafeCall(Data.Callback, self.Toggled)
+					end
+
+					if self.OnChanged then 
+						self.OnChanged(self.Toggled, self.Value)
+					end
+
+					Update()
+				end
+
+				Items["KeyButton"]:ChangeItemTheme({TextColor3 = "Text", BackgroundColor3 = "Background"})
+				Items["KeyButton"]:Tween(nil, {TextColor3 = Library.Theme.Text})
+				--CalculateCount(Data.Count)
+				self.Picking = false
+			end
+
+			function Keybind:SetMode(Mode)
+				for Index, Value in Modes do 
+					if Index == Mode then 
+						Value[1]:Tween(nil, {BackgroundTransparency = 0})
+						Value[2]:Tween(nil, {TextTransparency = 0})
+					else
+						Value[1]:Tween(nil, {BackgroundTransparency = 1})
+						Value[2]:Tween(nil, {TextTransparency = 0.4})
+					end
+				end
+
+				Library.Flags[Data.Flag] = {
+					Mode = self.Mode,
+					Key = self.Key,
+					Toggled = self.Toggled
+				}
+
+				if Data.Callback then 
+					Library:SafeCall(Data.Callback, self.Toggled)
+				end
+
+				if self.OnChanged then 
+					self.OnChanged(self.Toggled, self.Value)
+				end
+
+				Update()
+			end
+
+			local Debounce = false
+
+			function Keybind:SetOpen(Bool)
+				if Debounce then 
+					return
+				end
+
+				self.IsOpen = Bool 
+
+				Debounce = true
+
+				if self.IsOpen then
+					Items["KeybindWindow"].Instance.Visible = true
+					Items["KeybindWindow"].Instance.Position = UDim2New(0, Items["KeyButton"].Instance.AbsolutePosition.X, 0, Items["KeyButton"].Instance.AbsolutePosition.Y + 25)
+
+					for Index, Value in Library.OpenFrames do
+						if Value ~= self and Value.Key then 
+							Value:SetOpen(false)
+						end
+					end
+
+					Library.OpenFrames[self] = self
+				else
+					if Library.OpenFrames[self] then
+						Library.OpenFrames[self] = nil
+					end
+				end
+
+				local Descendants = Items["KeybindWindow"].Instance:GetDescendants()
+				TableInsert(Descendants, Items["KeybindWindow"].Instance)
+
+				local NewTween
+
+				for _, Object in Descendants do 
+					local TransparencyProperty = Tween:GetProperty(Object)
+
+					if not TransparencyProperty then
+						continue
+					end
+
+					if StringFind(Object.ClassName, "UI") then
+						continue
+					end
+
+					Object.ZIndex = self.IsOpen and 15 or 1
+
+					if type(TransparencyProperty) == "table" then 
+						for _, Property in TransparencyProperty do 
+							NewTween = Tween:FadeItem(Object, Property, self.IsOpen, Data.Window.FadeSpeed)
+						end
+					else
+						NewTween = Tween:FadeItem(Object, TransparencyProperty, self.IsOpen, Data.Window.FadeSpeed)
+					end
+				end
+
+				Library:Connect(NewTween.Tween.Completed, function()
+					Debounce = false
+					Items["KeybindWindow"].Instance.Visible = self.IsOpen
+				end)
+			end
+
+			function Keybind:Press(Bool)
+				if self.Mode == "Toggle" then 
+					self.Toggled = not self.Toggled
+				elseif self.Mode == "Hold" then 
+					self.Toggled = Bool
+				elseif self.Mode == "Always" then 
+					self.Toggled = true
+				end
+
+				Library.Flags[Data.Flag] = {
+					Mode = self.Mode,
+					Key = self.Key,
+					Toggled = self.Toggled
+				}
+
+				if Data.Callback then 
+					Library:SafeCall(Data.Callback, self.Toggled)
+				end
+
+				if self.OnChanged then 
+					self.OnChanged(self.Toggled, self.Value)
+				end
+
+				Update()
+			end
+
+			Items["KeyButton"]:Connect("MouseButton2Down", function()
+				Keybind:SetOpen(not Keybind.IsOpen)
+			end)
+
+			Items["KeyButton"]:Connect("MouseButton1Click", function()
+				if Keybind.Picking then 
+					return
+				end
+
+				Keybind.Picking = true
+
+				Items["KeyButton"]:ChangeItemTheme({TextColor3 = "Accent", BackgroundColor3 = "Background"})
+				Items["KeyButton"]:Tween(nil, {TextColor3 = Library.Theme.Accent})
+
+				local InputBegan 
+				InputBegan = UserInputService.InputBegan:Connect(function(Input)
+					if Input.UserInputType == Enum.UserInputType.Keyboard then 
+						Keybind:Set(Input.KeyCode)
+					else
+						Keybind:Set(Input.UserInputType)
+					end
+
+					InputBegan:Disconnect()
+					InputBegan = nil
+				end)
+			end)
+
+			Items["Hold"]:Connect("MouseButton1Down", function()
+				Keybind.Mode = "Hold"
+				Keybind:SetMode("Hold")
+			end)
+
+			Items["Toggle"]:Connect("MouseButton1Down", function()
+				Keybind.Mode = "Toggle"
+				Keybind:SetMode("Toggle")
+			end)
+
+			Items["Always"]:Connect("MouseButton1Down", function()
+				Keybind.Mode = "Always"
+				Keybind:SetMode("Always")
+			end)
+
+			Library:Connect(UserInputService.InputBegan, function(Input)
+				if tostring(Input.KeyCode) == Keybind.Key or tostring(Input.UserInputType) == Keybind.Key and not Keybind.Value == "None" then
+					if Keybind.Mode == "Toggle" then 
+						Keybind:Press()
+					elseif Keybind.Mode == "Hold" then 
+						Keybind:Press(true)
+					elseif Keybind.Mode == "Always" then 
+						Keybind:Press(true)
+					end
+				end
+			end)
+
+			Library:Connect(UserInputService.InputEnded, function(Input)
+				if tostring(Input.KeyCode) == Keybind.Key or tostring(Input.UserInputType) == Keybind.Key and not Keybind.Value == "None"  then
+					if Keybind.Mode == "Hold" then 
+						Keybind:Press(false)
+					elseif Keybind.Mode == "Always" then 
+						Keybind:Press(true)
+					end
+				end
+			end)
+
+			if Data.Default then
+				Keybind.Mode = Data.Mode or "Toggle"
+				Keybind:SetMode(Keybind.Mode)
+				Keybind:Set({Key = Data.Default, Mode = Data.Mode})
+			end
+
+			Library.SetFlags[Data.Flag] = function(Value)
+				Keybind:Set(Value)
+			end
+
+			return Keybind, Items 
+		end
+
+		Components.Textbox = function(Data)
+			local Textbox = {
+				Value = "",
+				Flag = Data.Flag,
+				OnChanged = nil,
+				Disabled = false
+			}
+
+			local Items = { } do
+				Items["Textbox"] = Instances:Create("Frame", {
+					Parent = Data.Parent.Instance,
+					Name = "\0",
+					BackgroundTransparency = 1,
+					Size = UDim2New(1, 0, 0, 46),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Items["Text"] = Instances:Create("TextLabel", {
+					Parent = Items["Textbox"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Text = Data.Name,
+					AutomaticSize = Enum.AutomaticSize.X,
+					BackgroundTransparency = 1,
+					Size = UDim2New(0, 0, 0, 15),
+					BorderSizePixel = 0,
+					ZIndex = 2,
+					TextSize = 15,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+				Items["Background"] = Instances:Create("Frame", {
+					Parent = Items["Textbox"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					AnchorPoint = Vector2New(0, 1),
+					Position = UDim2New(0, 0, 1, 0),
+					Size = UDim2New(1, 0, 0, 25),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(36, 32, 39)
+				})  Items["Background"]:AddToTheme({BackgroundColor3 = "Element"})
+
+				Instances:Create("UIGradient", {
+					Parent = Items["Background"].Instance,
+					Name = "\0",
+					Rotation = 90,
+					Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(216, 216, 216))}
+				}):AddToTheme({Color = function()
+					return RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, Library.Theme["Gradient"])}
+				end})
+
+				Instances:Create("UICorner", {
+					Parent = Items["Background"].Instance,
+					Name = "\0",
+					CornerRadius = UDimNew(0, 5)
+				})
+
+				Items["Input"] = Instances:Create("TextBox", {
+					Parent = Items["Background"].Instance,
+					Name = "\0",
+					FontFace = Library.Font,
+					TextStrokeColor3 = FromRGB(255, 255, 255),
+					PlaceholderColor3 = FromRGB(185, 185, 185),
+					PlaceholderText = Data.Placeholder,
+					TextSize = 15,
+					Size = UDim2New(1, -16, 1, 0),
+					TextColor3 = FromRGB(255, 255, 255),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ClearTextOnFocus = false,
+					Text = "",
+					ZIndex = 2,
+					BackgroundTransparency = 1,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					CursorPosition = -1,
+					Position = UDim2New(0, 8, 0, 0),
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["Input"]:AddToTheme({TextColor3 = "Text", PlaceholderColor3 = "Inactive Text"})
+			end
+
+			function Textbox:Set(Value)
+				if self.Disabled then 
+					return 
+				end
+
+				Items["Input"].Instance.Text = Value
+				Library.Flags[self.Flag] = Value
+
+				if Data.Callback then 
+					Library:SafeCall(Data.Callback, Value)
+				end
+
+				if self.OnChanged then 
+					Library:SafeCall(self.OnChanged, Value)
+				end
+			end
+
+			function Textbox:SetText(Text)
+				Items["Input"].Instance.Text = Text
+			end
+
+			function Textbox:SetDisabled(Bool)
+				self.Disabled = Bool 
+
+				if self.Disabled then 
+					Items["Text"]:Tween(nil, {TextTransparency = 0.6})
+					Items["Background"]:Tween(nil, {BackgroundTransparency = 0.6})
+					Items["Input"]:Tween(nil, {TextTransparency = 0.6})
+				else
+					Items["Text"]:Tween(nil, {TextTransparency = 0})
+					Items["Background"]:Tween(nil, {BackgroundTransparency = 0})
+					Items["Input"]:Tween(nil, {TextTransparency = 0})
+				end
+			end
+
+			function Textbox:SetVisible(Bool)
+				Items["Textbox"].Instance.Visible = Bool
+			end
+
+			local SearchData = {
+				Name = Data.Name,
+				Item = Items["Textbox"]
+			}
+
+			local PageSearchData = Library.SearchItems[Data.Page]
+
+			if not PageSearchData and not Data.Debounce then 
+				return 
+			end
+
+			TableInsert(PageSearchData, SearchData)
+
+			Items["Input"]:Connect("Focused", function()
+				if Textbox.Disabled then 
+					return
+				end
+
+				Items["Input"]:ChangeItemTheme({TextColor3 = "Accent", PlaceholderColor3 = "Inactive Text"})
+				Items["Input"]:Tween(nil, {TextColor3 = Library.Theme.Accent})
+			end)
+
+			Items["Input"]:Connect("FocusLost", function()
+				if Textbox.Disabled then 
+					return
+				end
+
+				Items["Input"]:ChangeItemTheme({TextColor3 = "Text", PlaceholderColor3 = "Inactive Text"})
+				Items["Input"]:Tween(nil, {TextColor3 = Library.Theme.Text})
+
+				Textbox:Set(Items["Input"].Instance.Text)
+			end)
+
+			if Data.Disabled then 
+				Textbox:SetDisabled(Data.Disabled)
+			end
+
+			if Data.Default then 
+				Textbox:Set(Data.Default)
+			end
+
+			Library.SetFlags[Data.Flag] = function(Value)
+				Textbox:Set(Value)
+			end
+
+			return Textbox, Items 
+		end
+	end
+
+	Library.Notification = function(self, Text, Description, Duration)
+		Duration = math.max(Duration or 1, 0.1)
+
+		local Items = { } do
+			Items["Notification"] = Instances:Create("Frame", {
+				Parent = Library.NotifHolder.Instance,
+				Name = "Notification",
+				BackgroundTransparency = 0.06,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				BackgroundColor3 = FromRGB(16, 16, 16),
+				BorderSizePixel = 0,
+				Size = UDim2New(0, 320, 0, 70)
+			}) Items["Notification"]:AddToTheme({BackgroundColor3 = "Background"})
+
+			Instances:Create("UICorner", {
+				Parent = Items["Notification"].Instance,
+				CornerRadius = UDimNew(0, 8)
+			})
+
+			Items["Stroke"] = Instances:Create("UIStroke", {
+				Parent = Items["Notification"].Instance,
+				Color = FromRGB(158, 114, 158),
+				Transparency = 0.8
+			})
+
+			Items["Title"] = Instances:Create("TextLabel", {
+				Parent = Items["Notification"].Instance,
+				FontFace = Library.Font,
+				Text = Text,
+				TextColor3 = FromRGB(199, 199, 203),
+				TextSize = 16,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				BackgroundTransparency = 1,
+				Size = UDim2New(1, -20, 0, 20),
+				Position = UDim2New(0, 10, 0, 6)
+			}) Items["Title"]:AddToTheme({TextColor3 = "Text"})
+
+			Items["Description"] = Instances:Create("TextLabel", {
+				Parent = Items["Notification"].Instance,
+				FontFace = Library.Font,
+				Text = Description,
+				TextColor3 = FromRGB(180, 180, 185),
+				TextSize = 15,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextYAlignment = Enum.TextYAlignment.Top,
+				BackgroundTransparency = 1,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				TextWrapped = true,
+				Size = UDim2New(1, -20, 0, 0),
+				Position = UDim2New(0, 10, 0, 28)
+			}) Items["Description"]:AddToTheme({TextColor3 = "Text"})
+
+			Items["Duration"] = Instances:Create("Frame", {
+				Parent = Items["Notification"].Instance,
+				BackgroundColor3 = FromRGB(44, 38, 44),
+				BorderSizePixel = 0,
+				Size = UDim2New(1, -20, 0, 6),
+				Position = UDim2New(0, 10, 1, -12)
+			}) Items["Duration"]:AddToTheme({BackgroundColor3 = "Inline"})
+
+			Items["Accent"] = Instances:Create("Frame", {
+				Parent = Items["Duration"].Instance,
+				BackgroundColor3 = FromRGB(255, 188, 254),
+				BorderSizePixel = 0,
+				Size = UDim2New(1, 0, 1, 0)
+			}) Items["Accent"]:AddToTheme({BackgroundColor3 = "Accent"})
+
+			Instances:Create("UICorner", {
+				Parent = Items["Accent"].Instance
+			})
+		end
+
+		Items["Accent"]:Tween(
+			TweenInfo.new(Duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
+			{Size = UDim2New(0, 0, 1, 0)}
+		)
+
+		task.delay(Duration, function()
+			Tween:Create(Items["Notification"].Instance, TweenInfo.new(0.3), {BackgroundTransparency = 1}, true)
+			task.wait(0.3)
+			Items["Notification"]:Clean()
+		end)
+	end
+
+	Library.KeybindList = function(self)
+		local KeybindList = { }
+		self.KeyList = KeybindList
+
+		local Items = { } do
+			Items["KeybindList"] = Instances:Create("Frame", {
+				Parent = Library.Holder.Instance,
+				Name = "\0",
+				BackgroundTransparency = 0.30000001192092896,
+				Position = UDim2New(0, 15, 0.5, 0),
+				BorderColor3 = FromRGB(0, 0, 0),
+				BorderSizePixel = 0,
+				AutomaticSize = Enum.AutomaticSize.XY,
+				BackgroundColor3 = FromRGB(15, 12, 16)
+			})  Items["KeybindList"]:AddToTheme({BackgroundColor3 = "Background"})
+
+			Items["KeybindList"]:MakeDraggable()
+
+			Instances:Create("UICorner", {
+				Parent = Items["KeybindList"].Instance,
+				Name = "\0",
+				CornerRadius = UDimNew(0, 5)
+			})
+
+			Items["Title"] = Instances:Create("TextLabel", {
+				Parent = Items["KeybindList"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				TextColor3 = FromRGB(255, 255, 255),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Text = "Keybinds",
+				BackgroundTransparency = 1,
+				Size = UDim2New(0, 0, 0, 15),
+				BorderSizePixel = 0,
+				AutomaticSize = Enum.AutomaticSize.X,
+				TextSize = 15,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})  Items["Title"]:AddToTheme({TextColor3 = "Text"})
+
+			Instances:Create("UIPadding", {
+				Parent = Items["KeybindList"].Instance,
+				Name = "\0",
+				PaddingTop = UDimNew(0, 8),
+				PaddingBottom = UDimNew(0, 8),
+				PaddingRight = UDimNew(0, 8),
+				PaddingLeft = UDimNew(0, 8)
+			})
+
+			Items["Content"] = Instances:Create("Frame", {
+				Parent = Items["KeybindList"].Instance,
+				Name = "\0",
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 8, 0, 20),
+				BorderColor3 = FromRGB(0, 0, 0),
+				BorderSizePixel = 0,
+				AutomaticSize = Enum.AutomaticSize.XY,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			Instances:Create("UIListLayout", {
+				Parent = Items["Content"].Instance,
+				Name = "\0",
+				Padding = UDimNew(0, 4),
+				SortOrder = Enum.SortOrder.LayoutOrder
+			})
+
+			Instances:Create("UIPadding", {
+				Parent = Items["Content"].Instance,
+				Name = "\0",
+				PaddingRight = UDimNew(0, 5)
+			})
+		end
+
+		function KeybindList:Add(Key, Name, Mode)
+			local NewKey = Instances:Create("TextLabel", {
+				Parent = Items["Content"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				TextColor3 = FromRGB(255, 255, 255),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Text = ""..Key.." - ".. Name .. " (".. Mode .. ")",
+				BackgroundTransparency = 1,
+				Size = UDim2New(0, 0, 0, 20),
+				BorderSizePixel = 0,
+				AutomaticSize = Enum.AutomaticSize.X,
+				TextSize = 15,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})  NewKey:AddToTheme({TextColor3 = "Text"})
+
+			Instances:Create("UIPadding", {
+				Parent = NewKey.Instance,
+				Name = "\0",
+				PaddingRight = UDimNew(0, 3),
+				PaddingLeft = UDimNew(0, 3)
+			})
+
+			function NewKey:Set(Key, Name, Mode)
+				NewKey.Instance.Text = ""..Key.." - ".. Name .. " (".. Mode .. ")"
+			end
+
+			function NewKey:SetStatus(Bool)
+				if Bool then 
+					NewKey:ChangeItemTheme({TextColor3 = "Accent"})
+					NewKey:Tween(nil, {TextColor3 = Library.Theme.Accent})
+				else
+					NewKey:ChangeItemTheme({TextColor3 = "Text"})
+					NewKey:Tween(nil, {TextColor3 = Library.Theme.Text})
+				end
+			end
+
+			return NewKey
+		end
+
+		function KeybindList:SetVisible(Bool)
+			Items["KeybindList"].Instance.Visible = Bool
+		end
+
+		return KeybindList
+	end
+
+	Library.Watermark = function(self, Name)
+		local Watermark = { }
+
+		local Items = { } do
+			Items["Watermark"] = Instances:Create("Frame", {
+				Parent = Library.Holder.Instance,
+				Name = "\0",
+				BorderColor3 = FromRGB(0, 0, 0),
+				AnchorPoint = Vector2New(0.5, 0),
+				Position = UDim2New(0.5, 0, 0, 15),
+				Size = UDim2New(0, 100, 0, 60),
+				BorderSizePixel = 0,
+				AutomaticSize = Enum.AutomaticSize.XY,
+				BackgroundColor3 = FromRGB(16, 18, 21)
+			})  Items["Watermark"]:AddToTheme({BackgroundColor3 = "Background"})
+
+			Instances:Create("UIGradient", {
+				Parent = Items["Watermark"].Instance,
+				Name = "\0",
+				Rotation = 84,
+				Color = RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, FromRGB(211, 211, 211))}
+			}):AddToTheme({Color = function()
+				return RGBSequence{RGBSequenceKeypoint(0, FromRGB(255, 255, 255)), RGBSequenceKeypoint(1, Library.Theme.Gradient)}
+			end})
+
+			Instances:Create("UICorner", {
+				Parent = Items["Watermark"].Instance,
+				Name = "\0",
+				CornerRadius = UDimNew(0, 5)
+			})
+
+			Items["Text"] = Instances:Create("TextLabel", {
+				Parent = Items["Watermark"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				TextColor3 = FromRGB(255, 255, 255),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Text = Name,
+				Size = UDim2New(0, 0, 0, 0),
+				AnchorPoint = Vector2New(0, 0.5),
+				Position = UDim2New(0, 0, 0.5, 0),
+				BackgroundTransparency = 1,
+				TextXAlignment = Enum.TextXAlignment.Center,
+				BorderSizePixel = 0,
+				AutomaticSize = Enum.AutomaticSize.XY,
+				TextSize = 15,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+			Instances:Create("UIPadding", {
+				Parent = Items["Watermark"].Instance,
+				Name = "\0",
+				PaddingTop = UDimNew(0, 7),
+				PaddingBottom = UDimNew(0, 7),
+				PaddingRight = UDimNew(0, 7),
+				PaddingLeft = UDimNew(0, 7)
+			})
+		end
+
+		function Watermark:SetVisible(Bool)
+			Items["Watermark"].Instance.Visible = Bool
+		end
+
+		local Frametimer = tick()
+		local Framecount = 0
+
+		local FramesPerSecond = 60
+
+		Library:Connect(RunService.RenderStepped, function()
+			Framecount += 1
+
+			if tick() - Frametimer >= 1 then 
+				FramesPerSecond = Framecount
+
+				Frametimer = tick()
+				Framecount = 0
+			end
+
+			Items["Text"].Instance.Text = string.format("%s\nFPS: %s | PING: %s ms", Name, tostring(FramesPerSecond), tostring(MathFloor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())))
+		end)
+
+		return Watermark
+	end
+
+	Library.Window = function(self, Properties)
+		Properties = Properties or { }
+
+		local Window = {
+			Name = Properties.Name or Properties.name or "oahtware",
+			Size = Properties.Size or Properties.size or (not IsMobile and UDim2New(0, 770, 0, 526) or UDim2New(0, 526, 0, 350)),
+			FadeSpeed = Properties.FadeSpeed or Properties.fadespeed or 0.25,
+			BackgroundIcon = Properties.BackgroundIcon or Properties.backgroundicon or "rbxassetid://",
+
+			Pages = { },
+			IsOpen = false,
+
+			Items = { }
+		}
+
+		local Items = { } do
+			Items["MainFrame"] = Instances:Create("Frame", {
+				Parent = (Library.Holder and Library.Holder.Instance) or nil,
+				Name = "\0",
+				BorderColor3 = FromRGB(0, 0, 0),
+				AnchorPoint = Vector2New(0, 0),
+				BackgroundTransparency = 0.3,
+				Position = UDim2New(0, Camera.ViewportSize.X / 3.5, 0, Camera.ViewportSize.Y / 3.5),
+				Size = Window.Size,
+				ClipsDescendants = true,
+				Visible = true,
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(15, 12, 16)
+			})  Items["MainFrame"]:AddToTheme({BackgroundColor3 = "Background"})
+
+			Items["MainFrame"]:MakeDraggable()
+			Items["MainFrame"]:MakeResizeable(Vector2New(Window.Size.X.Offset, Window.Size.Y.Offset), Vector2New(9999, 9999))
+
+			Items["ImageBackground"] = Instances:Create("ImageLabel", {
+				Parent = Items["MainFrame"].Instance,
+				Name = "\0",
+				BorderColor3 = FromRGB(0, 0, 0),
+				Image = Window.BackgroundIcon,
+				BackgroundTransparency = 1,
+				Size = UDim2New(1, 0, 1, 0),
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			Instances:Create("UICorner", {
+				Parent = Items["ImageBackground"].Instance,
+				Name = "\0",
+				CornerRadius = UDimNew(0, 5)
+			})
+
+			Instances:Create("UICorner", {
+				Parent = Items["MainFrame"].Instance,
+				Name = "\0",
+				CornerRadius = UDimNew(0, 5)
+			})
+
+			Items["Shadow"] = Instances:Create("ImageLabel", {
+				Parent = Items["MainFrame"].Instance,
+				Name = "\0",
+				ImageColor3 = FromRGB(0, 0, 0),
+				ImageTransparency = 0.5600000023841858,
+				AnchorPoint = Vector2New(0.5, 0.5),
+				Image = "rbxassetid://112971167999062",
+				ZIndex = -1,
+				BorderSizePixel = 0,
+				SliceCenter = RectNew(Vector2New(112, 112), Vector2New(147, 147)),
+				ScaleType = Enum.ScaleType.Slice,
+				BorderColor3 = FromRGB(0, 0, 0),
+				BackgroundTransparency = 1,
+				Position = UDim2New(0.5, 0, 0.5, 0),
+				SliceScale = 0.6000000238418579,
+				Size = UDim2New(1, 55, 1, 55),
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})  Items["Shadow"]:AddToTheme({ImageColor3 = "Shadow"})
+
+			Items["Title"] = Instances:Create("TextLabel", {
+				Parent = Items["MainFrame"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				TextColor3 = FromRGB(255, 255, 255),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Text = Window.Name,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2New(0, 0, 0, 15),
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 9, 0, 8),
+				BorderSizePixel = 0,
+				ZIndex = 2,
+				TextSize = 15,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})  Items["Title"]:AddToTheme({TextColor3 = "Text"})
+
+			Items["Pages"] = Instances:Create("Frame", {
+				Parent = Items["MainFrame"].Instance,
+				Name = "\0",
+				BorderColor3 = FromRGB(0, 0, 0),
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 0, 0, 30),
+				Size = not IsMobile and UDim2New(0, 224, 1, -30) or UDim2New(0, 150, 1, -30),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			Instances:Create("UIPadding", {
+				Parent = Items["Pages"].Instance,
+				Name = "\0",
+				PaddingRight = UDimNew(0, 8),
+				PaddingLeft = UDimNew(0, 8)
+			})
+
+			Instances:Create("UIListLayout", {
+				Parent = Items["Pages"].Instance,
+				Name = "\0",
+				Padding = UDimNew(0, 8),
+				SortOrder = Enum.SortOrder.LayoutOrder
+			})
+
+			Items["Content"] = Instances:Create("Frame", {
+				Parent = Items["MainFrame"].Instance,
+				Name = "\0",
+				BorderColor3 = FromRGB(0, 0, 0),
+				BackgroundTransparency = 1,
+				Position = not IsMobile and UDim2New(0, 225, 0, 30) or UDim2New(0, 163, 0, 30),
+				Size = not IsMobile and UDim2New(1, -233, 1, -38) or UDim2New(1, -171, 1, -38),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			Items["MinimizeButton"] = Instances:Create("ImageButton", {
+				Parent = Items["MainFrame"].Instance,
+				Name = "\0",
+				BorderColor3 = FromRGB(0, 0, 0),
+				Size = UDim2New(0, 17, 0, 17),
+				AutoButtonColor = false,
+				AnchorPoint = Vector2New(1, 0),
+				Image = "rbxassetid://94817928404736",
+				Position = UDim2New(1, -27, 0, 3),
+				BackgroundTransparency = 1,
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			Instances:Create("Frame", {
+				Parent = Items["MainFrame"].Instance,
+				Name = "\0",
+				Size = UDim2New(0, 1, 1, 0),
+				Position = not IsMobile and UDim2New(0, 220, 0, 0) or UDim2New(0, 152, 0, 0),
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(41, 37, 45)
+			}):AddToTheme({BackgroundColor3 = "Border"})
+
+			Items["CloseButton"] = Instances:Create("ImageButton", {
+				Parent = Items["MainFrame"].Instance,
+				Name = "\0",
+				ScaleType = Enum.ScaleType.Fit,
+				BorderColor3 = FromRGB(0, 0, 0),
+				Size = UDim2New(0, 17, 0, 17),
+				AutoButtonColor = false,
+				AnchorPoint = Vector2New(1, 0),
+				Image = "rbxassetid://76001605964586",
+				BackgroundTransparency = 1,
+				Position = UDim2New(1, -8, 0, 8),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			Items["Search"] = Instances:Create("Frame", {
+				Parent = Items["Content"].Instance,
+				Name = "\0",
+				Size = UDim2New(1, 0, 0, 35),
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(22, 20, 24)
+			})  Items["Search"]:AddToTheme({BackgroundColor3 = "Inline"})
+
+			Instances:Create("UICorner", {
+				Parent = Items["Search"].Instance,
+				Name = "\0",
+				CornerRadius = UDimNew(0, 5)
+			})
+
+			Items["Icon"] = Instances:Create("ImageLabel", {
+				Parent = Items["Search"].Instance,
+				Name = "\0",
+				ScaleType = Enum.ScaleType.Fit,
+				ImageTransparency = 0.4000000059604645,
+				BorderColor3 = FromRGB(0, 0, 0),
+				Size = UDim2New(0, 20, 0, 20),
+				AnchorPoint = Vector2New(0, 0.5),
+				Image = "rbxassetid://71924825350727",
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 8, 0.5, 0),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			Items["Input"] = Instances:Create("TextBox", {
+				Parent = Items["Search"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				AnchorPoint = Vector2New(0, 0.5),
+				PlaceholderColor3 = FromRGB(185, 185, 185),
+				PlaceholderText = "Search..",
+				TextSize = 15,
+				Size = UDim2New(1, -43, 0, 15),
+				TextColor3 = FromRGB(255, 255, 255),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Text = "",
+				BackgroundTransparency = 1,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				ZIndex = 2,
+				Position = UDim2New(0, 35, 0.5, 0),
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})  Items["Input"]:AddToTheme({TextColor3 = "Text", PlaceholderColor3 = "Inactive Text"})
+
+			Items["Cursor"] = Instances:Create("Frame", {
+				Parent = Library.Holder.Instance,
+				Name = "\0",
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 0, 0, 0),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Size = UDim2New(0, 16, 0, 16),
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(0, 0, 0)
+			})
+
+			Items["Image"] = Instances:Create("ImageLabel", {
+				Parent = Items["Cursor"].Instance,
+				Name = "\0",
+				ImageColor3 = FromRGB(232, 186, 248),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Image = "rbxassetid://132511743665753",
+				BackgroundTransparency = 1,
+				Size = UDim2New(0, 16, 0, 16),
+				BorderSizePixel = 0,
+				ZIndex = 10001,
+				Rotation = -90,
+				BackgroundColor3 = FromRGB(232, 186, 248)
+			})  Items["Image"]:AddToTheme({ImageColor3 = "Accent"})
+
+			if IsMobile then 
+				Items["FloatingButton"] = Instances:Create("TextButton", {
+					Parent = Library.Holder.Instance,
+					Text = "",
+					AutoButtonColor = false,
+					Name = "\0",
+					Position = UDim2New(0, 125, 0, 125),
+					BorderColor3 = FromRGB(0, 0, 0),
+					Size = UDim2New(0, 104, 0, 34),
+					BorderSizePixel = 0,
+					ZIndex = 127,
+					BackgroundColor3 = Library.Theme.Background
+				})  Items["FloatingButton"]:AddToTheme({BackgroundColor3 = "Background"})
+
+				Items["FloatingButton"]:MakeDraggable()
+
+				Items["OpenTitle"] = Instances:Create("TextLabel", {
+					Parent = Items["FloatingButton"].Instance,
+					BorderColor3 = FromRGB(0, 0, 0),
+					Name = "\0",
+					Text = "Toggle",
+					FontFace = Library.Font,
+					TextColor3 = FromRGB(255, 255, 255),
+					TextSize = 15,
+					BackgroundTransparency = 1,
+					AnchorPoint = Vector2New(0.5, 0.5),
+					Position = UDim2New(0.5, 0, 0.5, 0),
+					ZIndex = 127,
+					Size = UDim2New(1, -10, 1, -10),
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})  Items["OpenTitle"]:AddToTheme({TextColor3 = "Text"})
+
+				Instances:Create("UICorner", {
+					Parent = Items["FloatingButton"].Instance,
+					CornerRadius = UDimNew(0, 10)
+				}) 
+
+				Items["FloatingButton"]:Connect("MouseButton1Down", function(Input)
+					IsOpen = not IsOpen
+					task.wait()
+					Window:SetOpen(IsOpen)
+					Items["OpenTitle"].Instance.Text = "Toggle"
+				end)
+			end
+
+			Window.Items = Items
+		end
+
+		UserInputService.MouseIconEnabled = false
+
+		local Debounce = false
+
+		function Window:SetBackgroundTransparency(Value)
+			Items["MainFrame"].Instance.BackgroundTransparency = Value
+		end
+
+		function Window:SetBackgroundImage(Value)
+			Items["BackgroundImage"].Instance.Image = Value
+		end
+
+		local RenderStepped
+
+		Items["Input"]:Connect("Focused", function()
+			local PageSearchData = Library.SearchItems[Library.CurrentPage]
+
+			if not PageSearchData then
+				return 
+			end
+
+			RenderStepped = RunService.RenderStepped:Connect(function()
+				for Index, Value in PageSearchData do 
+					local Name = Value.Name
+					local Element = Value.Item
+
+					if StringFind(StringLower(Name), StringLower(Items["Input"].Instance.Text)) then
+						if Items["Input"].Instance.Text ~= "" then 
+							Element.Instance.Visible  = true 
+						else
+							Element.Instance.Visible  = true 
+						end
+					else
+						Element.Instance.Visible = false
+					end
+				end
+			end)
+		end)
+
+		Items["Input"]:Connect("FocusLost", function()
+			if RenderStepped then 
+				RenderStepped:Disconnect()
+				RenderStepped = nil
+			end
+		end)
+
+		local IsMinisize = false
+		local IsOpen = false
+		local OldSize = Items["MainFrame"].Instance.AbsoluteSize
+
+		function Window:Minimize(Bool)
+			IsMinisize = Bool
+
+			if IsMinisize then 
+				Items["MainFrame"]:Tween(nil, {Size = UDim2New(0, OldSize.X, 0, 35)})
+				Items["MainFrame"]:Tween(nil, {Size = UDim2New(0, 275, 0, 35)})
+			else
+				Items["MainFrame"]:Tween(nil, {Size = UDim2New(0, OldSize.X, 0, OldSize.Y)})
+			end
+		end
+
+		function Window:SetOpen(Bool)
+			IsOpen = Bool
+
+			if IsOpen then
+				Items["MainFrame"].Instance.Visible = true
+			else
+				Items["MainFrame"].Instance.Visible = false
+			end
+		end
+
+		Library:Connect(UserInputService.InputBegan, function(Input)
+			if tostring(Input.KeyCode) == Library.MenuKeybind or tostring(Input.UserInputType) == Library.MenuKeybind then
+				Window.IsOpen = not Window.IsOpen
+				Items["Image"].Instance.Visible = Window.IsOpen
+				UserInputService.MouseIconEnabled = not Window.IsOpen
+				Items["MainFrame"].Instance.Visible = Window.IsOpen
+			end
+		end)
+
+		Library:Connect(RunService.RenderStepped, function()
+			local MouseLocation = UserInputService:GetMouseLocation() 
+			Items["Cursor"].Instance.Position = UDim2New(0, MouseLocation.X - 1, 0, MouseLocation.Y - 56)           
+		end)
+
+		Items["MinimizeButton"]:Connect("MouseButton1Down", function()
+			Window:Minimize(not IsMinisize)
+		end)
+
+		Items["CloseButton"]:Connect("MouseButton1Down", function()
+			Window.IsOpen = false
+			Items["MainFrame"].Instance.Visible = false
+		end)
+
+		return setmetatable(Window, self)
+	end
+
+
+
+	Library.Page = function(self, Properties)
+		Properties = Properties or { }
+
+		local Page = {
+			Window = self,
+
+			Name = Properties.Name or Properties.name or "Page",
+			Columns = Properties.Columns or Properties.columns or 2,
+
+			Active = false,
+			IsKeyPage = Properties.IsKeyPage or Properties.iskeypage or false,
+
+			Items = { },
+			ColumnsData = { }
+		}
+
+		local Items = { } do
+			Items["Inactive"] = Instances:Create("TextButton", {
+				Parent = Page.Window.Items["Pages"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				TextColor3 = FromRGB(0, 0, 0),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Text = "",
+				AutoButtonColor = false,
+				BorderSizePixel = 0,
+				BackgroundTransparency = 1,
+				Size = UDim2New(1, 0, 0, 35),
+				ClipsDescendants = true,
+				ZIndex = 2,
+				TextSize = 15,
+				BackgroundColor3 = FromRGB(22, 20, 24)
+			})  Items["Inactive"]:AddToTheme({BackgroundColor3 = "Inline"})
+
+			Instances:Create("UICorner", {
+				Parent = Items["Inactive"].Instance,
+				Name = "\0",
+				CornerRadius = UDimNew(0, 5)
+			})
+
+			Items["Liner"] = Instances:Create("Frame", {
+				Parent = Items["Inactive"].Instance,
+				Name = "\0",
+				BorderColor3 = FromRGB(0, 0, 0),
+				AnchorPoint = Vector2New(0, 0.5),
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, -3, 0.5, 0),
+				Size = UDim2New(0, 3, 1, -20),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 174, 254)
+			})  Items["Liner"]:AddToTheme({BackgroundColor3 = "Accent"})
+
+			Instances:Create("UICorner", {
+				Parent = Items["Liner"].Instance,
+				Name = "\0",
+				CornerRadius = UDimNew(1, 0)
+			})
+
+			Items["Text"] = Instances:Create("TextLabel", {
+				Parent = Items["Inactive"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				TextColor3 = FromRGB(255, 255, 255),
+				TextTransparency = 0.4,
+				Text = Page.Name,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2New(0, 0, 0, 15),
+				AnchorPoint = Vector2New(0, 0.5),
+				BorderSizePixel = 0,
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 4, 0.5, 0),
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				TextSize = 15,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+			Items["Page"] = Instances:Create("Frame", {
+				Parent = Page.Window.Items["Content"].Instance,
+				Name = "\0",
+				Visible = false,
+				BackgroundTransparency = 1,
+				Size = UDim2New(1, 0, 1, 0),
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			if not Page.IsKeyPage then
+				Items["Columns"] = Instances:Create("Frame", {
+					Parent = Items["Page"].Instance,
+					Name = "\0",
+					BorderColor3 = FromRGB(0, 0, 0),
+					BackgroundTransparency = 1,
+					Position = UDim2New(0, 0, 0, 43),
+					Size = UDim2New(1, 0, 1, -43),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				Instances:Create("UIListLayout", {
+					Parent = Items["Columns"].Instance,
+					Name = "\0",
+					FillDirection = Enum.FillDirection.Horizontal,
+					HorizontalFlex = Enum.UIFlexAlignment.Fill,
+					Padding = UDimNew(0, 8),
+					SortOrder = Enum.SortOrder.LayoutOrder,
+					VerticalFlex = Enum.UIFlexAlignment.Fill
+				})
+
+				for Index = 1, Page.Columns do 
+					local NewColumn = Instances:Create("ScrollingFrame", {
+						Parent = Items["Columns"].Instance,
+						Name = "\0",
+						ScrollBarImageColor3 = FromRGB(0, 0, 0),
+						Active = true,
+						AutomaticCanvasSize = Enum.AutomaticSize.Y,
+						ScrollBarThickness = 0,
+						BorderColor3 = FromRGB(0, 0, 0),
+						BackgroundTransparency = 1,
+						Size = UDim2New(0, 100, 0, 100),
+						BackgroundColor3 = FromRGB(255, 255, 255),
+						ZIndex = 2,
+						BorderSizePixel = 0,
+						CanvasSize = UDim2New(0, 0, 0, 0)
+					})
+
+					Instances:Create("UIPadding", {
+						Parent = NewColumn.Instance,
+						Name = "\0",
+						PaddingBottom = UDimNew(0, 8)
+					})
+
+					Instances:Create("UIListLayout", {
+						Parent = NewColumn.Instance,
+						Name = "\0",
+						Padding = UDimNew(0, 8),
+						SortOrder = Enum.SortOrder.LayoutOrder
+					})
+
+					Page.ColumnsData[Index] = NewColumn
+				end
+			else
+				Items["Page"].Instance.Size = UDim2New(1, 0, 1, -43)
+				Items["Page"].Instance.Position = UDim2New(0, 0, 0, 43)
+
+				Instances:Create("UIListLayout", {
+					Parent = Items["Page"].Instance,
+					Name = "\0",
+					VerticalAlignment = Enum.VerticalAlignment.Center,
+					SortOrder = Enum.SortOrder.LayoutOrder,
+					HorizontalAlignment = Enum.HorizontalAlignment.Center,
+					Padding = UDimNew(0, 15)
+				})
+			end
+
+			Page.Items = Items
+		end
+
+		if not Page.IsKeyPage then 
+			Library.SearchItems[Page] = { }
+		end
+
+		local Debounce = false 
+
+		function Page:Turn(Bool)
+			self.Active = Bool
+			Items["Page"].Instance.Parent = self.Active and Page.Window.Items["Content"].Instance or Library.UnusedHolder.Instance
+
+			if self.Active then
+				Items["Page"].Instance.Visible = true
+
+				Items["Liner"]:Tween(nil, {BackgroundTransparency = 0, Size = UDim2New(0, 6, 1, -20)})
+				Items["Inactive"]:Tween(nil, {BackgroundTransparency = 0})
+				Items["Text"]:Tween(nil, {TextTransparency = 0, Position = UDim2New(0, 12, 0.5, 0)})
+
+				Library.CurrentPage = Page
+			else
+				Items["Liner"]:Tween(nil, {BackgroundTransparency = 1, Size = UDim2New(0, 3, 1, -20)})
+				Items["Inactive"]:Tween(nil, {BackgroundTransparency = 1})
+				Items["Text"]:Tween(nil, {TextTransparency = 0.4, Position = UDim2New(0, 4, 0.5, 0)})
+				Items["Page"].Instance.Visible = false
+			end
+		end
+
+		function Page:AddKey(Text, Key, GetKeyLink, Callback)
+			if not self.IsKeyPage then
+				return 
+			end
+
+			local NewKey = {
+				Text = Text,
+				Key = Key,
+
+				Success = false,
+			}
+
+			local InputTextbox, InputTextboxItems
+			local Button, CheckKeyButton, GetKeyButton, ButtonItems
+
+			local SubItems = { } do
+				SubItems["NewKey"] = Instances:Create("Frame", {
+					Parent = Items["Page"].Instance,
+					Name = "\0",
+					BackgroundTransparency = 1,
+					Size = UDim2New(1, -125, 0, 80),
+					BorderColor3 = FromRGB(0, 0, 0),
+					ZIndex = 2,
+					BorderSizePixel = 0,
+					BackgroundColor3 = FromRGB(255, 255, 255)
+				})
+
+				InputTextbox, InputTextboxItems = Components.Textbox({
+					Name = "Enter key here..",
+					Flag = Library:NextFlag(),
+					Parent = SubItems["NewKey"],
+					Page = self,
+					Placeholder = "..",
+					Disabled = false
+				})
+
+				Button, ButtonItems = Components.Button({
+					Parent = SubItems["NewKey"],
+					Page = self,
+				})
+
+				ButtonItems["Button"].Instance.AnchorPoint = Vector2New(0, 1)
+				ButtonItems["Button"].Instance.Position = UDim2New(0, 0, 1, 0)
+
+				CheckKeyButton = Button:Add("Check key", function()
+					NewKey:Check()
+				end, false)
+
+				GetKeyButton = Button:Add("Get key", function()
+					NewKey:GetKey()
+				end, false)
+			end
+
+			function NewKey:Check()
+				if InputTextboxItems["Input"].Instance.Text == NewKey.Key then
+					NewKey.Success = true
+					Callback()
+					return
+				else
+					NewKey.Success = false
+					InputTextbox:SetText("Key is false.")
+					task.wait(2)
+					InputTextbox:SetText("Enter key here..")
+				end
+			end
+
+			function NewKey:GetKey()
+				setclipboard(tostring(GetKeyLink))
+				InputTextbox:SetText("Copied link to your clipboard!")
+				task.wait(2)
+				InputTextbox:SetText("Enter key here..")
+			end
+		end
+
+		Items["Inactive"]:Connect("MouseButton1Down", function()
+			for Index, Value in Page.Window.Pages do
+				Value:Turn(Value == Page)
+			end
+		end)
+
+		if #Page.Window.Pages == 0 then 
+			Page:Turn(true)
+		end
+
+		TableInsert(Page.Window.Pages, Page)
+		return setmetatable(Page, Library.Pages)
+	end
+
+	Library.Pages.Section = function(self, Properties)
+		Properties = Properties or { }
+
+		local Section = {
+			Window = self.Window,
+			Page = self,
+
+			Name = Properties.Name or Properties.name or "Section",
+			Side = Properties.Side or Properties.side or 1,
+
+			Items = { }
+		}
+
+		local Items = { } do
+			Items["Section"] = Instances:Create("Frame", {
+				Parent = Section.Page.ColumnsData[Section.Side].Instance,
+				Name = "\0",
+				BorderSizePixel = 0,
+				Size = UDim2New(1, 0, 0, 45),
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				BackgroundColor3 = FromRGB(22, 20, 24)
+			})  Items["Section"]:AddToTheme({BackgroundColor3 = "Inline"})
+
+			Instances:Create("UICorner", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				CornerRadius = UDimNew(0, 5)
+			})
+
+			Instances:Create("UIGradient", {
+				Parent = Items["Section"].Instance,
+				Name = "\0"
+			})
+
+			Instances:Create("UIPadding", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				PaddingBottom = UDimNew(0, 8)
+			})
+
+			Items["Text"] = Instances:Create("TextLabel", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				TextColor3 = FromRGB(255, 255, 255),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Text = Section.Name,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2New(0, 0, 0, 15),
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 8, 0, 8),
+				BorderSizePixel = 0,
+				ZIndex = 2,
+				TextSize = 15,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+			Instances:Create("Frame", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				Size = UDim2New(1, -16, 0, 1),
+				Position = UDim2New(0, 8, 0, 28),
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(41, 37, 45)
+			}):AddToTheme({BackgroundColor3 = "Border"})
+
+			Items["Content"] = Instances:Create("Frame", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				BorderColor3 = FromRGB(0, 0, 0),
+				BorderSizePixel = 0,
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 8, 0, 38),
+				Size = UDim2New(1, -16, 0, 0),
+				ZIndex = 2,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			Instances:Create("UIListLayout", {
+				Parent = Items["Content"].Instance,
+				Name = "\0",
+				Padding = UDimNew(0, 6),
+				SortOrder = Enum.SortOrder.LayoutOrder
+			})
+
+			Section.Items = Items
+		end
+
+		return setmetatable(Section, Library.Sections)
+	end
+
+	Library.Pages.ImageSection = function(self, Properties)
+		Properties = Properties or { }
+
+		local Section = {
+			Window = self.Window,
+			Page = self,
+
+			Name = Properties.Name or Properties.name or "ImageSection",
+			Side = Properties.Side or Properties.side or 1,
+			Images  = Properties.Images or Properties.images or {
+				["Scary Cat"] = "115002736787206",
+			},
+
+			Items = { }
+		}
+
+		local Items = { } do
+			Items["Section"] = Instances:Create("Frame", {
+				Parent = Section.Page.ColumnsData[Section.Side].Instance,
+				Name = "\0",
+				BorderSizePixel = 0,
+				Size = UDim2New(1, 0, 0, 45),
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				BackgroundColor3 = FromRGB(22, 20, 24)
+			})  Items["Section"]:AddToTheme({BackgroundColor3 = "Inline"})
+
+			Instances:Create("UICorner", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				CornerRadius = UDimNew(0, 5)
+			})
+
+			Instances:Create("UIGradient", {
+				Parent = Items["Section"].Instance,
+				Name = "\0"
+			})
+
+			Items["Text"] = Instances:Create("TextLabel", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				TextColor3 = FromRGB(255, 255, 255),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Text = Section.Name,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2New(0, 0, 0, 15),
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 8, 0, 8),
+				BorderSizePixel = 0,
+				ZIndex = 2,
+				TextSize = 15,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+			Instances:Create("Frame", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				Size = UDim2New(1, -16, 0, 1),
+				Position = UDim2New(0, 8, 0, 28),
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(41, 37, 45)
+			}):AddToTheme({BackgroundColor3 = "Border"})
+
+			Instances:Create("UIPadding", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				PaddingBottom = UDimNew(0, 8)
+			})
+
+			Items["Image"] = Instances:Create("ImageLabel", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				ScaleType = Enum.ScaleType.Fit,
+				BorderColor3 = FromRGB(0, 0, 0),
+				Size = UDim2New(1, -16, 0, IsMobile and 179 or 279),
+				Image = "rbxassetid://",
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 8, 0, 35),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			Section.Items = Items
+		end 
+
+		local ImagesDropdown, ImagesDropdownItems = Components.Dropdown({
+			Name = "Images",
+			Parent = Items["Section"],
+			Flag = "Images"..Section.Name,
+			Items = { },
+			Default = nil,
+			Multi = false,
+			Page = Section.Page,
+			Window = Section.Window,
+			IsLabelDropdown = false,
+			Disabled = false
+		})
+
+		ImagesDropdownItems["Dropdown"].Instance.Position = UDim2New(0, 8, 0, Items["Image"].Instance.AbsoluteSize.Y + 46)
+		ImagesDropdownItems["Dropdown"].Instance.Size = UDim2New(1, -16, 0, 25)
+
+		for Index, Value in Section.Images do 
+			ImagesDropdown:Add(Index)
+		end
+
+		ImagesDropdown.OnChanged = function(Value)
+			local ImageData = Section.Images[Value] 
+
+			if not ImageData then
+				Items["Image"].Instance.Image = "rbxassetid://"
+				return 
+			end
+
+			Items["Image"].Instance.Image = "rbxassetid://"..ImageData
+		end
+
+		return setmetatable(Section, Library.Sections)
+	end
+
+	Library.Pages.ViewportSection = function(self, Properties)
+		Properties = Properties or { }
+
+		local Section = {
+			Window = self.Window,
+			Page = self,
+
+			Name = Properties.Name or Properties.name or "Section",
+			Side = Properties.Side or Properties.side or "Left",
+			Part = Properties.Part or Properties.part or nil,
+
+			Items = { }
+		}
+
+		local Items = { } do
+			Items["Section"] = Instances:Create("TextButton", {
+				Parent = Section.Page.ColumnsData[Section.Side].Instance,
+				Name = "\0",
+				AutoButtonColor = false,
+				Text = "",
+				BorderSizePixel = 0,
+				Size = UDim2New(1, 0, 0, 45),
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				BackgroundColor3 = FromRGB(22, 20, 24)
+			})  Items["Section"]:AddToTheme({BackgroundColor3 = "Inline"})
+
+			Instances:Create("UICorner", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				CornerRadius = UDimNew(0, 5)
+			})
+
+			Instances:Create("UIGradient", {
+				Parent = Items["Section"].Instance,
+				Name = "\0"
+			})
+
+			Items["Text"] = Instances:Create("TextLabel", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				TextColor3 = FromRGB(255, 255, 255),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Text = Section.Name,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2New(0, 0, 0, 15),
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 8, 0, 8),
+				BorderSizePixel = 0,
+				ZIndex = 2,
+				TextSize = 15,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})  Items["Text"]:AddToTheme({TextColor3 = "Text"})
+
+			Instances:Create("Frame", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				Size = UDim2New(1, -16, 0, 1),
+				Position = UDim2New(0, 8, 0, 28),
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(41, 37, 45)
+			}):AddToTheme({BackgroundColor3 = "Border"})
+
+			Instances:Create("UIPadding", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				PaddingBottom = UDimNew(0, 8)
+			})
+
+			Items["PartViewer"] = Instances:Create("ViewportFrame", {
+				Parent = Items["Section"].Instance,
+				Name = "\0",
+				BorderColor3 = FromRGB(0, 0, 0),
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 8, 0, 35),
+				Size = UDim2New(1, -16, 0, 225),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+		end
+
+		local ViewportCamera = InstanceNew("Camera")
+		Items["PartViewer"].Instance.CurrentCamera = ViewportCamera
+
+		local ClonedPart = Section.Part:Clone()
+		ClonedPart.Anchored = true
+		ClonedPart.Parent = Items["PartViewer"].Instance
+		ClonedPart.Position = Vector3New(0, 5, 0)
+
+		local Distance = MathMax(Section.Part.Size.X, Section.Part.Size.Y, Section.Part.Size.Z) * 3
+		ViewportCamera.CFrame = CFrameNew(0, Distance * 0.5, Distance)
+
+		local LastPosition 
+		local IsRotating = false
+		local Sensitivity = 0.7
+
+		Items["PartViewer"]:Connect("InputBegan", function(Input)
+			if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
+				IsRotating = true
+				LastPosition = Input.Position
+
+				Input.Changed:Connect(function()
+					if Input.UserInputState == Enum.UserInputState.End then
+						IsRotating = false
+						LastPosition = nil
+					end
+				end)
+			end
+		end)
+
+		Items["PartViewer"]:Connect("InputChanged", function(Input)
+			if Input.UserInputType == Enum.UserInputType.MouseMovement or Input.UserInputType == Enum.UserInputType.Touch then
+				if not LastPosition then 
+					return
+				end
+
+				if not IsRotating then
+					return
+				end
+
+				local Delta = Input.Position - LastPosition
+				ClonedPart.CFrame = ClonedPart.CFrame * CFrameAngles(0, MathRad(-Delta.X * Sensitivity), 0) -- yaw
+				ClonedPart.CFrame = ClonedPart.CFrame * CFrameAngles(MathRad(Delta.Y * Sensitivity), 0, 0) -- pitch
+				LastPosition = Input.Position
+			end
+		end)
+
+		return setmetatable(Section, Library.Sections)
+	end
+
+	Library.Sections.Toggle = function(self, Properties)
+		Properties = Properties or { }
+
+		local Toggle = {
+			Window = self.Window,
+			Page = self.Page,
+			Section = self,
+
+			Name = Properties.Name or Properties.name or "Toggle",
+			Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+			Default = Properties.Default or Properties.default or false,
+			Callback = Properties.Callback or Properties.callback or function() end,
+			Disabled = Properties.Disabled or Properties.disabled or false,
+			OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+			Tooltip = Properties.Tooltip or Properties.tooltip or nil,
+
+			Count = 0
+		}
+
+		local NewToggle, ToggleItems = Components.Toggle({
+			Name = Toggle.Name,
+			Parent = Toggle.Section.Items["Content"],
+			Flag = Toggle.Flag,
+			Default = Toggle.Default,
+			Page = Toggle.Page,
+			Section = Toggle.Section,
+			OnChanged = Toggle.OnChanged,
+			Callback = Toggle.Callback,
+			Disabled = Toggle.Disabled
+		})
+
+		ToggleItems["Toggle"]:Tooltip(Toggle.Tooltip)
+
+		function Toggle:Set(Bool)
+			NewToggle:Set(Bool)
+		end
+
+		function Toggle:SetText(Text)
+			NewToggle:SetText(Text)
+		end
+
+		function Toggle:SetDisabled(Bool)
+			NewToggle:SetDisabled(Bool)
+		end
+
+		function Toggle:SetVisible(Bool)
+			NewToggle:SetVisible(Bool)
+		end
+
+		function Toggle:OnChanged(Callback)
+			NewToggle.OnChanged = Callback
+			Callback(NewToggle.Value) 
+		end
+
+		function Toggle:Colorpicker(Properties)
+			Properties = Properties or { }
+
+			local Colorpicker = {
+				Window = self.Window,
+				Page = self.Page,
+				Section = self.Section,
+
+				Name = Properties.Name or Properties.name or "Colorpicker",
+				Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+				Alpha = Properties.Alpha or Properties.alpha or 0,
+				Default = Properties.Default or Properties.default or Color3.fromRGB(255, 255, 255),
+				Callback = Properties.Callback or Properties.callback or function() end,
+				OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+				Disabled = Properties.Disabled or Properties.disabled or false
+			}
+
+			Toggle.Count += 1
+
+			local NewColorpicker, ColorpickerItems = Components.Colorpicker({
+				Name = Colorpicker.Name,
+				Count = Toggle.Count,
+				Parent = ToggleItems["SubElementsHolder"],
+				Flag = Colorpicker.Flag,
+				Default = Colorpicker.Default,
+				Alpha = Colorpicker.Alpha,
+				Page = Colorpicker.Page,
+				Section = Colorpicker.Section,
+				OnChanged = Colorpicker.OnChanged,
+				Window = Colorpicker.Window,
+				IsToggle = true,
+				Callback = Colorpicker.Callback,
+				Disabled = Colorpicker.Disabled
+			})
+
+			return NewColorpicker
+		end
+
+		function Toggle:Keybind(Properties)
+			Properties = Properties or { }
+
+			local Keybind = {
+				Window = self.Window,
+				Page = self.Page,
+				Section = self.Section,
+
+				Name = Properties.Name or Properties.name or "Keybind",
+				Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+				Default = Properties.Default or Properties.default or nil,
+				Mode = Properties.Mode or Properties.mode or "Toggle",
+				Callback = Properties.Callback or Properties.callback or function() end,
+				OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+			}
+
+			Toggle.Count += 1
+
+			local NewKeybind, KeybindItems = Components.Keybind({
+				Name = Keybind.Name,
+				Count = Toggle.Count,
+				Parent = ToggleItems["SubElementsHolder"],
+				Flag = Keybind.Flag,
+				Default = Keybind.Default,
+				Mode = Keybind.Mode,
+				IsToggle = true,
+				Page = Keybind.Page,
+				Section = Keybind.Section,
+				OnChanged = Keybind.OnChanged,
+				Window = Keybind.Window,
+				Callback = Keybind.Callback
+			})
+
+			return NewKeybind
+		end
+
+		return Toggle
+	end
+
+	Library.Sections.Checkbox = function(self, Properties)
+		Properties = Properties or { }
+
+		local Checkbox = {
+			Window = self.Window,
+			Page = self.Page,
+			Section = self,
+
+			Name = Properties.Name or Properties.name or "Checkbox",
+			Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+			Default = Properties.Default or Properties.default or false,
+			Callback = Properties.Callback or Properties.callback or function() end,
+			Disabled = Properties.Disabled or Properties.disabled or false,
+			OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+			Tooltip = Properties.Tooltip or Properties.tooltip or nil,
+
+			Count = 0
+		}
+
+		local NewCheckbox, CheckboxItems = Components.Checkbox({
+			Name = Checkbox.Name,
+			Parent = Checkbox.Section.Items["Content"],
+			Flag = Checkbox.Flag,
+			Default = Checkbox.Default,
+			Page = Checkbox.Page,
+			Section = Checkbox.Section,
+			OnChanged = Checkbox.OnChanged,
+			Callback = Checkbox.Callback,
+			Disabled = Checkbox.Disabled
+		})
+
+		CheckboxItems["Checkbox"]:Tooltip(Checkbox.Tooltip)
+
+		function Checkbox:Set(Bool)
+			NewCheckbox:Set(Bool)
+		end
+
+		function Checkbox:SetText(Text)
+			NewCheckbox:SetText(Text)
+		end
+
+		function Checkbox:SetDisabled(Bool)
+			NewCheckbox:SetDisabled(Bool)
+		end
+
+		function Checkbox:SetVisible(Bool)
+			NewCheckbox:SetVisible(Bool)
+		end
+
+		function Checkbox:OnChanged(Callback)
+			NewCheckbox.OnChanged = Callback
+			Callback(NewCheckbox.Value) 
+		end
+
+		function Checkbox:Colorpicker(Properties)
+			Properties = Properties or { }
+
+			local Colorpicker = {
+				Window = self.Window,
+				Page = self.Page,
+				Section = self.Section,
+
+				Name = Properties.Name or Properties.name or "Colorpicker",
+				Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+				Alpha = Properties.Alpha or Properties.alpha or 0,
+				Default = Properties.Default or Properties.default or Color3.fromRGB(255, 255, 255),
+				Callback = Properties.Callback or Properties.callback or function() end,
+				OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+				Disabled = Properties.Disabled or Properties.disabled or false
+			}
+
+			Checkbox.Count += 1
+
+			local NewColorpicker, ColorpickerItems = Components.Colorpicker({
+				Name = Colorpicker.Name,
+				Count = Checkbox.Count,
+				Parent = CheckboxItems["SubElementsHolder"],
+				Flag = Colorpicker.Flag,
+				Default = Colorpicker.Default,
+				Alpha = Colorpicker.Alpha,
+				Page = Colorpicker.Page,
+				Section = Colorpicker.Section,
+				OnChanged = Colorpicker.OnChanged,
+				Window = Colorpicker.Window,
+				IsCheckbox = true,
+				Callback = Colorpicker.Callback,
+				Disabled = Colorpicker.Disabled
+			})
+
+			return NewColorpicker
+		end
+
+		function Checkbox:Keybind(Properties)
+			Properties = Properties or { }
+
+			local Keybind = {
+				Window = self.Window,
+				Page = self.Page,
+				Section = self.Section,
+
+				Name = Properties.Name or Properties.name or "Keybind",
+				Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+				Default = Properties.Default or Properties.default or nil,
+				Mode = Properties.Mode or Properties.mode or "Toggle",
+				Callback = Properties.Callback or Properties.callback or function() end,
+				OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+			}
+
+			Checkbox.Count += 1
+
+			local NewKeybind, KeybindItems = Components.Keybind({
+				Name = Keybind.Name,
+				Count = Checkbox.Count,
+				Parent = CheckboxItems["SubElementsHolder"],
+				Flag = Keybind.Flag,
+				Default = Keybind.Default,
+				Mode = Keybind.Mode,
+				IsCheckbox = true,
+				Page = Keybind.Page,
+				Section = Keybind.Section,
+				OnChanged = Keybind.OnChanged,
+				Window = Keybind.Window,
+				Callback = Keybind.Callback
+			})
+
+			return NewKeybind
+		end
+
+		return Checkbox, NewCheckbox
+	end
+
+	Library.Sections.Button = function(self, Properties)
+		Properties = Properties or { }
+
+		local Button = {
+			Window = self.Window,
+			Page = self.Page,
+			Section = self
+		}
+
+		local NewButton, ButtonItems = Components.Button({
+			Parent = Button.Section.Items["Content"],
+			Page = Button.Page,
+		})
+
+		function Button:Add(Text, Callback, Confirmation, Disabled, Tooltip)
+			local _NewButton = {
+				Text = Text,
+				Callback = Callback,
+				Confirmation = Confirmation,
+				Disabled = Disabled
+			}
+
+			local NewAddedButton, NewAddedButtonItems = NewButton:Add(Text, Callback, Confirmation, Disabled)
+			NewAddedButtonItems["NewButton"]:Tooltip(Tooltip)
+
+			function _NewButton:SetText(Text)
+				NewAddedButton:SetText(Text)
+			end
+
+			function _NewButton:SetVisible(Bool)
+				NewAddedButton:SetVisible(Bool)
+			end
+
+			function _NewButton:SetDisabled(Bool)
+				NewAddedButton:SetDisabled(Bool)
+			end
+
+			function _NewButton:OnPressed(Callback)
+				NewAddedButton.OnPressed = Callback
+				Callback()
+			end
+
+			return _NewButton
+		end
+
+		function Button:SetVisible(Bool)
+			NewButton:SetVisible(Bool)
+		end
+
+		return Button
+	end
+
+	Library.Sections.Slider = function(self, Properties)
+		Properties = Properties or { }
+
+		local Slider = {
+			Window = self.Window,
+			Page = self.Page,
+			Section = self,
+
+			Name = Properties.Name or Properties.name or "Slider",
+			Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+			Default = Properties.Default or Properties.default or 0,
+			Min = Properties.Min or Properties.min or 0,
+			Max = Properties.Max or Properties.max or 100,
+			Decimals = Properties.Decimals or Properties.decimals or 1,
+			Suffix = Properties.Suffix or Properties.suffix or "",
+			Callback = Properties.Callback or Properties.callback or function() end,
+			OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+			Disabled = Properties.Disabled or Properties.disabled or false,
+			Tooltip = Properties.Tooltip or Properties.tooltip or nil
+		}
+
+		local NewSlider, SliderItems = Components.Slider({
+			Name = Slider.Name,
+			Parent = Slider.Section.Items["Content"],
+			Flag = Slider.Flag,
+			Default = Slider.Default,
+			Min = Slider.Min,
+			Max = Slider.Max,
+			Suffix = Slider.Suffix,
+			Decimals = Slider.Decimals,
+			Page = Slider.Page,
+			Section = Slider.Section,
+			OnChanged = Slider.OnChanged,
+			Callback = Slider.Callback,
+			Disabled = Slider.Disabled
+		})
+
+		SliderItems["Slider"]:Tooltip(Slider.Tooltip)
+
+		function Slider:Set(Value)
+			NewSlider:Set(Value)
+		end
+
+		function Slider:SetDisabled(Bool)
+			NewSlider:SetDisabled(Bool)
+		end
+
+		function Slider:SetVisible(Bool)
+			NewSlider:SetVisible(Bool)
+		end
+
+		function Slider:SetMin(Value)
+			NewSlider:SetMin(Value)
+		end
+
+		function Slider:SetMax(Value)
+			NewSlider:SetMax(Value)
+		end
+
+		function Slider:OnChanged(Callback)
+			NewSlider.OnChanged = Callback
+			Callback(NewSlider.Value)
+		end
+
+		function Slider:SetSuffix(Text)
+			NewSlider:SetSuffix(Text)
+		end
+
+		function Slider:SetText(Text)
+			NewSlider:SetText(Text)
+		end
+
+		return Slider
+	end
+
+	Library.Sections.Dropdown = function(self, Properties)
+		Properties = Properties or { }
+
+		local Dropdown = {
+			Window = self.Window,
+			Page = self.Page,
+			Section = self,
+
+			Name = Properties.Name or Properties.name or "Dropdown",
+			Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+			Default = Properties.Default or Properties.default or nil,
+			Items = Properties.Items or Properties.items or { },
+			Callback = Properties.Callback or Properties.callback or function() end,
+			Multi = Properties.Multi or Properties.multi or false,
+			OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+			IsLabelDropdown = Properties.IsLabelDropdown or Properties.islabeldropdown or false,
+			Disabled = Properties.Disabled or Properties.disabled or false,
+			Tooltip = Properties.Tooltip or Properties.tooltip or nil
+		}
+
+		local NewDropdown, DropdownItems = Components.Dropdown({
+			Name = Dropdown.Name,
+			Parent = Dropdown.Section.Items["Content"],
+			Flag = Dropdown.Flag,
+			Items = Dropdown.Items,
+			Default = Dropdown.Default,
+			Callback = Dropdown.Callback,
+			Multi = Dropdown.Multi,
+			Page = Dropdown.Page,
+			Window = Dropdown.Window,
+			IsLabelDropdown = Dropdown.IsLabelDropdown,
+			OnChanged = Dropdown.OnChanged,
+			Disabled = Dropdown.Disabled
+		})
+
+		DropdownItems["Dropdown"]:Tooltip(Dropdown.Tooltip)
+
+		function Dropdown:Set(Items)
+			NewDropdown:Set(Items)
+		end
+
+		function Dropdown:OnChanged(Callback)
+			NewDropdown.OnChanged = Callback
+			Callback(NewDropdown.Value)
+		end
+
+		function Dropdown:Remove(Option)
+			NewDropdown:Remove(Option)
+		end
+
+		function Dropdown:Add(Option, Icon)
+			NewDropdown:Add(Option, Icon)
+		end
+
+		function Dropdown:Clear()
+			NewDropdown:Clear()
+		end
+
+		function Dropdown:SetDisabled(Bool)
+			NewDropdown:SetDisabled(Bool)
+		end
+
+		function Dropdown:SetVisible(Bool)
+			NewDropdown:SetVisible(Bool)
+		end
+
+		function Dropdown:Refresh(List)
+			NewDropdown:Refresh(List)
+		end
+
+		function Dropdown:Get()
+			return NewDropdown:Get()
+		end
+
+		function Dropdown:SetText(Text)
+			NewDropdown:SetText(Text)
+		end
+
+		function Dropdown:SetMulti(Bool)
+			NewDropdown:SetMulti(Bool)
+		end
+
+		return Dropdown
+	end
+
+	Library.Sections.ToggleDropdown = function(self, Properties)
+		Properties = Properties or { }
+
+		local Dropdown = {
+			Window = self.Window,
+			Page = self.Page,
+			Section = self,
+
+			Name = Properties.Name or Properties.name or "Dropdown",
+			Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+			Default = Properties.Default or Properties.default or nil,
+			Items = Properties.Items or Properties.items or { },
+			Callback = Properties.Callback or Properties.callback or function() end,
+			Multi = Properties.Multi or Properties.multi or false,
+			OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+			Disabled = Properties.Disabled or Properties.disabled or false,
+			Tooltip = Properties.Tooltip or Properties.tooltip or nil
+		}
+
+		local NewDropdown, DropdownItems = Components.ToggleDropdown({
+			Name = Dropdown.Name,
+			Parent = Dropdown.Section.Items["Content"],
+			Flag = Dropdown.Flag,
+			Items = Dropdown.Items,
+			Default = Dropdown.Default,
+			Callback = Dropdown.Callback,
+			Multi = Dropdown.Multi,
+			Page = Dropdown.Page,
+			Window = Dropdown.Window,
+			OnChanged = Dropdown.OnChanged,
+			Disabled = Dropdown.Disabled
+		})
+
+		DropdownItems["Dropdown"]:Tooltip(Dropdown.Tooltip)
+
+		function Dropdown:Set(Items)
+			NewDropdown:Set(Items)
+		end
+
+		function Dropdown:OnChanged(Callback)
+			NewDropdown.OnChanged = Callback
+			Callback(NewDropdown.Value)
+		end
+
+		function Dropdown:Remove(Option)
+			NewDropdown:Remove(Option)
+		end
+
+		function Dropdown:Add(Option, Icon)
+			NewDropdown:Add(Option, Icon)
+		end
+
+		function Dropdown:Clear()
+			NewDropdown:Clear()
+		end
+
+		function Dropdown:SetDisabled(Bool)
+			NewDropdown:SetDisabled(Bool)
+		end
+
+		function Dropdown:SetVisible(Bool)
+			NewDropdown:SetVisible(Bool)
+		end
+
+		function Dropdown:Refresh(List)
+			NewDropdown:Refresh(List)
+		end
+
+		function Dropdown:Get()
+			return NewDropdown:Get()
+		end
+
+		function Dropdown:SetText(Text)
+			NewDropdown:SetText(Text)
+		end
+
+		function Dropdown:SetMulti(Bool)
+			NewDropdown:SetMulti(Bool)
+		end
+
+		return Dropdown
+	end
+
+	Library.Sections.Label = function(self, Text, Alignment, Tooltip, Outline)
+		local Label = {
+			Window = self.Window,
+			Page = self.Page,
+			Section = self,
+
+			Name = Text or "Label",
+			Alignment = Alignment or "Left",
+			Tooltip = Tooltip or nil,
+
+			Count = 0
+		}
+
+		local Items = {} do
+			Items["Label"] = Instances:Create("Frame", {
+				Parent = Label.Section.Items["Content"].Instance,
+				Name = "\0",
+				BackgroundTransparency = 1,
+				Size = UDim2New(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				BorderColor3 = FromRGB(0, 0, 0),
+				ZIndex = 2,
+				BorderSizePixel = 0,
+				BackgroundColor3 = FromRGB(255, 255, 255)
+			})
+
+			Items["Label"]:Tooltip(Label.Tooltip)
+
+			Items["Text"] = Instances:Create("TextLabel", {
+				Parent = Items["Label"].Instance,
+				Name = "\0",
+				FontFace = Library.Font,
+				TextColor3 = FromRGB(255, 255, 255),
+				BorderColor3 = FromRGB(0, 0, 0),
+				Text = Label.Name,
+				TextXAlignment = Enum.TextXAlignment[Label.Alignment],
+				TextYAlignment = Enum.TextYAlignment.Top,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				TextWrapped = true,
+				AnchorPoint = Vector2New(0, 0),
+				Size = UDim2New(1, 0, 0, 0),
+				RichText = true,
+				BackgroundTransparency = 1,
+				Position = UDim2New(0, 0, 0, 0),
+				BorderSizePixel = 0,
+				ZIndex = 2,
+				TextSize = 15,
+				BackgroundColor3 = FromRGB(255, 0, 255)
+			})
+			Items["Text"]:AddToTheme({ TextColor3 = "Text" })
+
+			if Outline then
+				Instances:Create("UIStroke", {
+					Parent = Items["Text"].Instance,
+					Name = "\0",
+					ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual,
+					LineJoinMode = Enum.LineJoinMode.Round,
+					Color = FromRGB(0, 0, 0),
+					Thickness = 1
+				})
+			end
+		end
+
+		function Label:Colorpicker(Properties)
+			Properties = Properties or { }
+
+			local Colorpicker = {
+				Window = self.Window,
+				Page = self.Page,
+				Section = self.Section,
+
+				Name = Properties.Name or Properties.name or "Colorpicker",
+				Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+				Alpha = Properties.Alpha or Properties.alpha or 0,
+				Default = Properties.Default or Properties.default or Color3.fromRGB(255, 255, 255),
+				Callback = Properties.Callback or Properties.callback or function() end,
+				OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+				Disabled = Properties.Disabled or Properties.disabled or false
+			}
+
+			Label.Count += 1
+
+			local NewColorpicker, ColorpickerItems = Components.Colorpicker({
+				Name = Colorpicker.Name,
+				Count = Label.Count,
+				Parent = Items["Label"],
+				Flag = Colorpicker.Flag,
+				Default = Colorpicker.Default,
+				Alpha = Colorpicker.Alpha,
+				Page = Colorpicker.Page,
+				Section = Colorpicker.Section,
+				OnChanged = Colorpicker.OnChanged,
+				Window = Colorpicker.Window,
+				Callback = Colorpicker.Callback,
+				Disabled = Colorpicker.Disabled
+			})
+
+			return NewColorpicker
+		end
+
+		function Label:Keybind(Properties)
+			Properties = Properties or { }
+
+			local Keybind = {
+				Window = self.Window,
+				Page = self.Page,
+				Section = self.Section,
+
+				Name = Properties.Name or Properties.name or "Keybind",
+				Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+				Default = Properties.Default or Properties.default or nil,
+				Mode = Properties.Mode or Properties.mode or "Toggle",
+				Callback = Properties.Callback or Properties.callback or function() end,
+				OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+			}
+
+			Label.Count += 1
+
+			local NewKeybind, KeybindItems = Components.Keybind({
+				Name = Keybind.Name,
+				Count = Label.Count,
+				Parent = Items["Label"],
+				Flag = Keybind.Flag,
+				Default = Keybind.Default,
+				Mode = Keybind.Mode,
+				Page = Keybind.Page,
+				Section = Keybind.Section,
+				OnChanged = Keybind.OnChanged,
+				Window = Keybind.Window,
+				Callback = Keybind.Callback
+			})
+
+			return NewKeybind
+		end
+
+		function Label:SetText(Text)
+			Text = tostring(Text)
+			Items["Text"].Instance.Text = Text
+		end
+
+		function Label:SetTextColor(Color)
+			Library:RemoveFromTheme(Items["Text"])
+			task.wait(0.1)
+			Items["Text"].Instance.TextColor3 = Color
+		end
+
+		local SearchData = {
+			Name = Label.Name,
+			Item = Items["Label"]
+		}
+
+		local PageSearchData = Library.SearchItems[Label.Page]
+
+		if not PageSearchData then 
+			return 
+		end
+
+		TableInsert(PageSearchData, SearchData)
+
+		return Label 
+	end
+
+	Library.Sections.Textbox = function(self, Properties)
+		Properties = Properties or { }
+
+		local Textbox = {
+			Window = self.Window,
+			Page = self.Page,
+			Section = self,
+
+			Name = Properties.Name or Properties.name or "Textbox",
+			Flag = Properties.Flag or Properties.flag or Library:NextFlag(),
+			Default = Properties.Default or Properties.default or "",
+			Placeholder = Properties.Placeholder or Properties.placeholder or "",
+			Callback = Properties.Callback or Properties.callback or function() end,
+			OnChanged = Properties.OnChanged or Properties.onchanged or function() end,
+			Disabled = Properties.Disabled or Properties.disabled or false,
+			Tooltip = Properties.Tooltip or Properties.tooltip or nil
+		}
+
+		local NewTextbox, TextboxItems = Components.Textbox({
+			Name = Textbox.Name,
+			Flag = Textbox.Flag,
+			Default = Textbox.Default,
+			Parent = Textbox.Section.Items["Content"],
+			Placeholder = Textbox.Placeholder,
+			Page = Textbox.Page,
+			Section = Textbox.Section,
+			OnChanged = Textbox.OnChanged,
+			Window = Textbox.Window,
+			Callback = Textbox.Callback,
+			Disabled = Textbox.Disabled
+		})
+
+		TextboxItems["Textbox"]:Tooltip(Textbox.Tooltip)
+
+		function Textbox:Set(Value)
+			NewTextbox:Set(Value)
+		end
+
+		function Textbox:SetText(Text)
+			NewTextbox:SetText(Text)
+		end
+
+		function Textbox:SetDisabled(Bool)
+			NewTextbox:SetDisabled(Bool)
+		end
+
+		function Textbox:SetVisible(Bool)
+			NewTextbox:SetVisible(Bool)
+		end
+
+		return Textbox
+	end
+
+	Library.CheckForAutoLoad = function(self)
+		local Config = readfile(self.Folders.Directory .. "/autoload.json")
+
+		if not Config or Config == "" then 
+			return 
+		end
+
+		local Success, Error = Library:LoadConfig(Config)
+
+		if Success then 
+			Library:Notification("Success!", "Succesfully autoloaded config.", 5)
+
+			task.wait(0.3)
+
+			Library:Thread(function() -- i do this because sometimes the themes dont update
+				for Index, Value in Library.Theme do 
+					Library.Theme[Index] = Library.Flags["Theme" .. Index].Color
+					Library:ChangeTheme(Index, Library.Flags["Theme" .. Index].Color)
+				end    
+			end)
+		else
+			Library:Notification("Error!", "Failed to load config.", 5)
+		end
+	end
+
+	Library.CreateSettingsPage = function(self, Window, Watermark, KeybindList)
+		local SettingsPage = Window:Page({
+			Name = "Settings",
+			Columns = 2
+		})
+		do -- pasted from my other ui
+			do
+				do -- Configs
+					local ConfigsSection = SettingsPage:Section({Name = "Configs", Side = 2})
+
+					local ConfigSelected 
+					local ConfigName
+
+					do
+						local ConfigsDropdown = ConfigsSection:Dropdown({
+							Name = "Configs", 
+							Flag = "ConfigsList", 
+							Items = { }, 
+							Multi = false,
+							Callback = function(Value)
+								ConfigSelected = Value
+							end
+						})
+
+						ConfigsSection:Textbox({
+							Name = "Name", 
+							Default = "", 
+							Flag = "ConfigName", 
+							Placeholder = "...", 
+							Callback = function(Value)
+								ConfigName = Value
+							end
+						})
+
+						local CreateDeleteButton = ConfigsSection:Button()
+
+						CreateDeleteButton:Add("Create", function()
+							if ConfigName and ConfigName ~= "" then
+								writefile(Library.Folders.Configs .. "/" .. ConfigName .. tostring(game.GameId) .. ".json", Library:GetConfig())
+								Library:RefreshConfigsList(ConfigsDropdown)
+							end
+						end, false)
+
+						CreateDeleteButton:Add("Delete", function()
+							if ConfigSelected then
+								local CurrentConfigName = string.gsub(ConfigSelected, ".json", "")
+								CurrentConfigName ..= "" .. game.GameId .. ".json"
+								Library:DeleteConfig(CurrentConfigName)
+								Library:RefreshConfigsList(ConfigsDropdown)
+							end
+						end, false)
+
+						local LoadSaveButton = ConfigsSection:Button()
+
+						LoadSaveButton:Add("Load", function()
+							if ConfigSelected then
+								local CurrentConfigName = string.gsub(ConfigSelected, ".json", "")
+								CurrentConfigName ..= "" .. game.GameId .. ".json"
+								local Success, Result = Library:LoadConfig(readfile(Library.Folders.Configs .. "/" .. CurrentConfigName))
+
+								if Success then 
+									Library:Notification("Success!", "Succesfully loaded config.", 5)
+
+									task.wait(0.3)
+
+									Library:Thread(function() -- i do this because sometimes the themes dont update
+										for Index, Value in Library.Theme do 
+											Library.Theme[Index] = Library.Flags["Theme" .. Index].Color
+											Library:ChangeTheme(Index, Library.Flags["Theme" .. Index].Color)
+										end    
+									end)
+								else
+									Library:Notification("Error!", "Failed to load config. Report this to the developers:\n"..Result, 5)
+								end
+							end
+						end, false)
+
+						LoadSaveButton:Add("Save", function()
+							if ConfigSelected then
+								local CurrentConfigName = string.gsub(ConfigSelected, ".json", "")
+								CurrentConfigName ..= "" .. game.GameId .. ".json"  
+
+								local Success, Error = Library:SafeCall(function()
+									writefile(Library.Folders.Configs .. "/" .. CurrentConfigName, Library:GetConfig())
+								end)
+
+								if not Success then 
+									Library:Notification("Error!", "Failed to save config. Report this to the developers:\n"..Error, 5)
+								else
+									Library:Notification("Success!", "Succesfully saved config.", 5)
+								end
+							end
+						end, false)
+
+						local RefreshlistButton = ConfigsSection:Button()
+
+						RefreshlistButton:Add("Refresh", function()
+							Library:RefreshConfigsList(ConfigsDropdown)
+						end, false)
+
+						local AutoloadButton = ConfigsSection:Button()
+
+						AutoloadButton:Add("Set autoload", function()
+							if ConfigSelected then 
+								local CurrentConfigName = string.gsub(ConfigSelected, ".json", "")
+								CurrentConfigName ..= "" .. game.GameId .. ".json"
+								writefile(Library.Folders.Directory .. "/autoload.json", readfile(Library.Folders.Configs .. "/" .. CurrentConfigName))
+								Library:Notification("Success!", "Succesfully set autoload.", 5)
+							end
+						end)
+
+						AutoloadButton:Add("Clear autoload", function()
+							writefile(Library.Folders.Directory .. "/autoload.json", "")
+						end)
+
+						ConfigsSection:Toggle({
+							Name = "Watermark",
+							Flag = "WatermarkEnabled",
+							Default = false,
+							Callback = function(Value)
+								Watermark:SetVisible(Value)
+							end
+						})
+
+						ConfigsSection:Toggle({
+							Name = "Keybind list",
+							Flag = "Keybind list",
+							Default = false,
+							Callback = function(Value)
+								KeybindList:SetVisible(Value)
+							end
+						})
+
+						Library:RefreshConfigsList(ConfigsDropdown)
+					end
+				end
+
+				do -- Themes
+					local ThemeSection = SettingsPage:Section({Name = "Themes", Side = 1})
+
+					local ThemeSelected 
+					local ThemeName
+
+					do
+						local ThemesDropdown = ThemeSection:Dropdown({
+							Name = "Themes", 
+							Flag = "ThemesList", 
+							Items = { }, 
+							Multi = false,
+							Callback = function(Value)
+								ThemeSelected = Value
+							end
+						})
+
+						ThemeSection:Textbox({
+							Name = "Name", 
+							Default = "", 
+							Flag = "ThemeName", 
+							Placeholder = "...", 
+							Callback = function(Value)
+								ThemeName = Value
+							end
+						})
+
+						local CreateDeleteButton = ThemeSection:Button()
+
+						CreateDeleteButton:Add("Create", function()
+							if ThemeName and ThemeName ~= "" then
+								writefile(Library.Folders.Themes .. "/" .. ThemeName .. ".json", Library:GetConfig())
+								Library:RefreshConfigsList(ThemesDropdown)
+							end
+						end, false)
+
+						CreateDeleteButton:Add("Delete", function()
+							if ThemeSelected then
+								Library:DeleteConfig(ThemeSelected)
+								Library:RefreshConfigsList(ThemesDropdown)
+							end
+						end, false)
+
+						local LoadSaveButton = ThemeSection:Button()
+
+						LoadSaveButton:Add("Load", function()
+							if ThemeSelected then
+								local Success, Result = Library:LoadTheme(readfile(Library.Folders.Themes .. "/" .. ThemeSelected))
+
+								if Success then 
+									Library:Notification("Success!", "Succesfully loaded theme.", 5)
+
+									task.wait(0.3)
+
+									Library:Thread(function() -- i do this because sometimes the themes dont update
+										for Index, Value in Library.Theme do 
+											Library.Theme[Index] = Library.Flags["Theme" .. Index].Color
+											Library:ChangeTheme(Index, Library.Flags["Theme" .. Index].Color)
+										end    
+									end)
+								else
+									Library:Notification("Error!", "Failed to load theme. Report this to the developers:\n"..Result, 5)
+								end
+							end
+						end, false)
+
+						LoadSaveButton:Add("Save", function()
+							if ThemeSelected then  
+								local Success, Error = Library:SafeCall(function()
+									writefile(Library.Folders.Themes .. "/" .. ThemeSelected, Library:GetTheme())
+								end)
+
+								if not Success then 
+									Library:Notification("Error!", "Failed to save theme. Report this to the developers:\n"..Error, 5)
+								else
+									Library:Notification("Success!", "Succesfully saved theme.", 5)
+								end
+							end
+						end, false)
+
+						local RefreshlistButton = ThemeSection:Button()
+
+						RefreshlistButton:Add("Refresh", function()
+							Library:RefreshThemesList(ThemesDropdown)
+						end, false)
+
+						local ThemesPresetDropdown = ThemeSection:Dropdown({
+							Name = "Themes Preset", 
+							Flag = "ThemesPresetList", 
+							Items = { }, 
+							Multi = false,
+							Callback = function(Value)
+								local ThemeData = Library.Themes[Value]
+
+								if not ThemeData then 
+									return
+								end
+
+								for Index, Value in Library.Theme do 
+									Library.Theme[Index] = ThemeData[Index]
+									Library:ChangeTheme(Index, ThemeData[Index])
+
+									Library.ThemeColorpickers[Index]:Set(ThemeData[Index])
+								end
+
+								task.wait(0.3)
+
+								Library:Thread(function()
+									for Index, Value in Library.Theme do 
+										Library.Theme[Index] = Library.Flags["Theme" .. Index].Color
+										Library:ChangeTheme(Index, Library.Flags["Theme" .. Index].Color)
+									end    
+								end)
+							end
+						})
+
+						for Index, Value in Library.Themes do 
+							ThemesPresetDropdown:Add(Index)
+						end
+
+						Library:RefreshThemesList(ThemesDropdown)
+					end
+				end
+
+				do -- Settings
+					local SettingsSection = SettingsPage:Section({Name = "Settings", Side = 2})
+
+					do
+						SettingsSection:Label("Menu keybind", "Left"):Keybind({
+							Name = "Menu keybind",
+							Flag = "Menu Keybind",
+							Default = Enum.KeyCode.RightControl,
+							Mode = "Toggle",
+							Callback = function(Value)
+								Library.MenuKeybind = Library.Flags["Menu Keybind"].Key
+							end
+						})
+
+						SettingsSection:Slider({
+							Name = "Background opacity",
+							Min = 0,
+							Max = 1,
+							Default = 0.3,
+							Decimals = 0.01,
+							Flag = "Background opacity",
+							Callback = function(Value)
+								Window:SetBackgroundTransparency(Value)
+							end
+						})
+
+						SettingsSection:Slider({
+							Name = "Tween time",
+							Min = 0,
+							Max = 5,
+							Default = 0.25,
+							Decimals = 0.01,
+							Flag = "Tween Time",
+							Callback = function(Value)
+								Library.Tween.Time = Value
+							end
+						})
+
+						SettingsSection:Dropdown({
+							Name = "Style",
+							Flag = "TweenStyle",
+							Default = "Cubic",
+							Items = {"Linear", "Sine", "Quad", "Cubic", "Quart", "Quint", "Exponential", "Circular", "Back", "Elastic", "Bounce"},
+							Callback = function(Value)
+								Library.Tween.Style = Enum.EasingStyle[Value]
+							end
+						})
+
+						SettingsSection:Dropdown({
+							Name = "Direction",
+							Flag = "TweenDirection",
+							Default = "Out",
+							Items = {"In", "Out", "InOut"},
+							Callback = function(Value)
+								Library.Tween.Direction = Enum.EasingDirection[Value]
+							end
+						})
+					end
+				end
+
+				do
+					local ThemeSection = SettingsPage:Section({
+						Name = "Theme",
+						Side = 1
+					})
+
+					do
+						for Index, Value in Library.Theme do 
+							Library.ThemeColorpickers[Index] = ThemeSection:Label(Index, "Left"):Colorpicker({Name = Index, Default = Value, Flag = "Theme"..Index, Callback = function(Value) 
+								Library.Theme[Index] = Value
+								Library:ChangeTheme(Index, Value)
+							end})
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+return Library
+end)()
+--=============================================================================
+-- Oahtware UI shim: library -> the API Oahtware's modules expect
+--=============================================================================
+--=============================================================================
+-- Oahtware UI shim
+--
+-- Presents the small window/page/section/control API that Oahtware's feature
+-- modules expect, implemented on top of the embedded UI library.
+-- Everything the bridge touches lives here: library handle, window wrapper,
+-- page (tab) -> grid -> section -> controls, plus a theme table that maps the
+-- library's palette names onto the ones the bridge uses.
+--=============================================================================
+K.OahtwareUI = (function()
+	local lib = K.OahtwareLib
+	if lib == nil then
+		warn("[Oahtware/UI] library missing")
+		return nil
+	end
+
+	local UserInputService = game:GetService("UserInputService")
+	local TweenService = game:GetService("TweenService")
+
+	-- the library draws every label with its own custom font; rows the shim draws
+	-- use the same face so nothing looks out of place
+	local UI_FONT = nil
+	pcall(function() UI_FONT = lib.Font end)
+
+	--------------------------------------------------------------------------------
+	-- Instance helpers (used by the bridge for keybind rows, tooltips, ...)
+	--------------------------------------------------------------------------------
+	local Util = {}
+
+	function Util.New(class, props)
+		local instance = Instance.new(class)
+		if type(props) == "table" then
+			for key, value in props do
+				pcall(function() instance[key] = value end)
+			end
+		end
+		return instance
+	end
+
+	function Util.Round(instance, radius)
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, radius or 6)
+		corner.Parent = instance
+		return corner
+	end
+
+	function Util.Stroke(instance, color, thickness, transparency)
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = color or Color3.fromRGB(60, 60, 70)
+		stroke.Thickness = thickness or 1
+		stroke.Transparency = transparency or 0
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		stroke.Parent = instance
+		return stroke
+	end
+
+	function Util.Pad(parent, top, right, bottom, left)
+		local padding = Instance.new("UIPadding")
+		padding.PaddingTop = UDim.new(0, top or 0)
+		padding.PaddingRight = UDim.new(0, right or 0)
+		padding.PaddingBottom = UDim.new(0, bottom or 0)
+		padding.PaddingLeft = UDim.new(0, left or 0)
+		padding.Parent = parent
+		return padding
+	end
+
+	function Util.Stack(parent, spacing)
+		local layout = Instance.new("UIListLayout")
+		layout.FillDirection = Enum.FillDirection.Vertical
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Padding = UDim.new(0, spacing or 0)
+		layout.Parent = parent
+		return layout
+	end
+
+	function Util.Label(props)
+		props = props or {}
+		local label = Instance.new("TextLabel")
+		label.BackgroundTransparency = 1
+		label.Font = props.Font or Enum.Font.GothamMedium
+		label.TextSize = props.TextSize or 12
+		label.TextXAlignment = props.TextXAlignment or Enum.TextXAlignment.Left
+		label.TextYAlignment = Enum.TextYAlignment.Center
+		label.Text = props.Text or ""
+		if props.TextColor3 ~= nil then label.TextColor3 = props.TextColor3 end
+		for key, value in props do
+			if key ~= "Text" and key ~= "TextColor3" and key ~= "Font" and key ~= "TextSize" then
+				pcall(function() label[key] = value end)
+			end
+		end
+		return label
+	end
+
+	--------------------------------------------------------------------------------
+	-- Theme: map the library palette onto the names the bridge reads
+	--------------------------------------------------------------------------------
+	local THEME_MAP = {
+		Text = "Text",
+		SubText = "Inactive Text",
+		Muted = "Inactive Text",
+		Surface = "Inline",
+		Panel = "Inline",
+		Field = "Element",
+		Elevated = "Element",
+		Stroke = "Border",
+		StrokeSoft = "Border",
+		Accent = "Accent",
+		AccentSoft = "Accent",
+		AccentText = "Background",
+		Window = "Background",
+		Shadow = "Shadow",
+		Gradient = "Gradient",
+	}
+
+	local Theme = setmetatable({}, {
+		__index = function(_, key)
+			local palette = lib.Theme or {}
+			local source = THEME_MAP[key]
+			local value = source and palette[source]
+			if typeof(value) == "Color3" then return value end
+			if key == "AccentText" then return Color3.fromRGB(15, 12, 16) end
+			return Color3.fromRGB(185, 185, 185)
+		end,
+	})
+
+	--------------------------------------------------------------------------------
+	-- Controls
+	--------------------------------------------------------------------------------
+	local function newestChild(parent, before)
+		if parent == nil then return nil end
+		for _, child in ipairs(parent:GetChildren()) do
+			if not before[child] then return child end
+		end
+		return nil
+	end
+
+	local function childSnapshot(parent)
+		local snapshot = {}
+		if parent == nil then return snapshot end
+		for _, child in ipairs(parent:GetChildren()) do
+			snapshot[child] = true
+		end
+		return snapshot
+	end
+
+	local function newWidget(kind, component, frame, initial, own)
+		local widget = {
+			kind = kind,
+			component = component,
+			own = own,
+			Frame = frame,
+			value = initial,
+			listeners = {},
+			suppress = false,
+		}
+
+		local function fire(self, value)
+			for _, listener in ipairs(self.listeners) do
+				task.spawn(function()
+					local ok, err = pcall(listener, value)
+					if not ok then warn("[Oahtware/UI] callback: " .. tostring(err)) end
+				end)
+			end
+		end
+
+		function widget:Get()
+			return self.value
+		end
+
+		function widget:Set(value, silent)
+			if value == self.value then
+				return
+			end
+			self.value = value
+			local component = self.component
+			if component ~= nil and type(component.Set) == "function" then
+				self.suppress = true
+				pcall(component.Set, component, value)
+				self.suppress = false
+			elseif self.own ~= nil then
+				pcall(self.own.set, value)
+			end
+			if not silent then fire(self, value) end
+		end
+
+		function widget:SetText(text)
+			local component = self.component
+			if component ~= nil then
+				if type(component.SetText) == "function" then pcall(component.SetText, component, tostring(text)) end
+				if type(component.SetName) == "function" then pcall(component.SetName, component, tostring(text)) end
+			end
+			if self.own ~= nil and type(self.own.setText) == "function" then
+				pcall(self.own.setText, tostring(text))
+			elseif self.Frame ~= nil then
+				local label = self.Frame:FindFirstChildWhichIsA("TextLabel", true)
+				if label ~= nil then label.Text = tostring(text) end
+			end
+		end
+
+		-- matches the bridge's expectation: registering does not fire, only real
+		-- value changes do (the bridge hydrates the initial value itself)
+		function widget:OnChanged(listener)
+			table.insert(self.listeners, listener)
+		end
+
+		function widget:SetOptions(list)
+			self.options = list
+			local component = self.component
+			if component ~= nil and type(component.Add) == "function" and type(list) == "table" then
+				for _, option in ipairs(list) do
+					pcall(component.Add, component, option)
+				end
+			elseif self.own ~= nil and type(self.own.setOptions) == "function" then
+				pcall(self.own.setOptions, list)
+			end
+		end
+
+		function widget:OnClicked(listener)
+			self.clicked = listener
+		end
+
+		function widget:SetFeatureEnabled(enabled)
+			local component = self.component
+			if component ~= nil and type(component.SetVisible) == "function" then
+				pcall(component.SetVisible, component, enabled ~= false)
+			end
+		end
+
+		widget._fire = function(self, value)
+			fire(self, value)
+		end
+		widget.SetShowInList = function() end
+		return widget
+	end
+
+	--------------------------------------------------------------------------------
+	-- Sections
+	--------------------------------------------------------------------------------
+	local Section = {}
+	Section.__index = Section
+
+	local function sectionContent(self)
+		local items = self.raw and self.raw.Items
+		local content = items and items["Content"]
+		local instance = content and content.Instance
+		if instance == nil and content ~= nil and typeof(content) == "Instance" then
+			instance = content
+		end
+		if instance ~= nil then return instance end
+		-- sections the library refused still carry a card of our own
+		return self.body or self.target
+	end
+
+	-- Creates one control: builds the library widget, then hands back a shim
+	-- widget whose value tracks the library's own state and whose listeners the
+	-- bridge can subscribe to.
+	-- When the library refuses a control we still draw a row, so a setting can
+	-- never go missing silently - the worst case is a row that says it is
+	-- unavailable.
+	--------------------------------------------------------------------------------
+	-- Rows the shim draws and wires itself
+	--
+	-- The library builds most controls, but on a live client it refuses some of
+	-- them (a page with only one column, a component that throws, a section the
+	-- library handed back without a content frame). Losing the setting is not an
+	-- option, so every kind of control also has a row we draw ourselves: tap the
+	-- track to set a slider, tap the row to flip a toggle, tap to open the option
+	-- list of a dropdown, tap a swatch to pick a colour. These are ordinary,
+	-- fully working controls - just drawn by the shim instead of the library.
+	--------------------------------------------------------------------------------
+	local SWATCHES = {
+		Color3.fromRGB(255, 96, 96), Color3.fromRGB(255, 158, 92), Color3.fromRGB(255, 226, 116),
+		Color3.fromRGB(158, 235, 120), Color3.fromRGB(110, 226, 190), Color3.fromRGB(112, 186, 255),
+		Color3.fromRGB(142, 148, 255), Color3.fromRGB(206, 136, 255), Color3.fromRGB(255, 136, 214),
+		Color3.fromRGB(245, 245, 245), Color3.fromRGB(146, 146, 152), Color3.fromRGB(28, 28, 32),
+	}
+
+	local function roundTo(value, step)
+		step = tonumber(step) or 0
+		if step <= 0 then return value end
+		return math.floor(value / step + 0.5) * step
+	end
+
+	local function fmtNumber(value)
+		local text = string.format("%.4f", tonumber(value) or 0)
+		text = string.gsub(text, "0+$", "")
+		text = string.gsub(text, "%.$", "")
+		return text
+	end
+
+	-- One drag connection for every slider the shim draws, instead of one each.
+	local dragTarget = nil
+	local dragConnection = nil
+	local function watchDragging()
+		if dragConnection ~= nil or UserInputService == nil then return end
+		local ok = pcall(function()
+			dragConnection = UserInputService.InputChanged:Connect(function(input)
+				local target = dragTarget
+				if target == nil then return end
+				local kind = input.UserInputType
+				if kind == Enum.UserInputType.Touch or kind == Enum.UserInputType.MouseMovement then
+					target(input.Position.X)
+				end
+			end)
+			UserInputService.InputEnded:Connect(function(input)
+				local kind = input.UserInputType
+				if kind == Enum.UserInputType.Touch or kind == Enum.UserInputType.MouseButton1 then
+					dragTarget = nil
+				end
+			end)
+		end)
+		if not ok then dragConnection = false end
+	end
+
+	local function ownRow(section, kind, props, initial, changed)
+		local parent = sectionContent(section)
+		if parent == nil then parent = section.body end
+		if parent == nil then parent = section.target end
+		if parent == nil then return nil end
+
+		local height = 26
+		if kind == "Slider" then
+			height = 46
+		elseif kind == "Input" then
+			height = 34
+		elseif kind == "Paragraph" then
+			height = 34
+		elseif kind == "Divider" then
+			height = 9
+		elseif kind == "Color" then
+			height = 26
+		end
+
+		local row = Util.New("Frame", {
+			Name = "OahtwareRow_" .. tostring(kind),
+			Size = UDim2.new(1, 0, 0, height),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 3,
+			Parent = parent,
+		})
+		row.LayoutOrder = #parent:GetChildren()
+
+		local api = { row = row, kind = kind, height = height }
+		local title = tostring(props.Name or props.Title or kind)
+
+		local function caption(text, size, position, alignment)
+			return Util.Label({
+				Text = text,
+				FontFace = UI_FONT,
+				TextSize = 13,
+				TextColor3 = Theme.Text,
+				TextXAlignment = alignment or Enum.TextXAlignment.Left,
+				Size = size,
+				Position = position,
+				ZIndex = 4,
+				Parent = row,
+			})
+		end
+
+		local function valueText(text)
+			return Util.Label({
+				Text = text,
+				FontFace = UI_FONT,
+				TextSize = 12,
+				TextColor3 = Theme.SubText,
+				TextXAlignment = Enum.TextXAlignment.Right,
+				Size = UDim2.new(0, 78, 0, 16),
+				Position = UDim2.new(1, -80, 0, 0),
+				ZIndex = 4,
+				Parent = row,
+			})
+		end
+
+		local function surface(zindex)
+			return Util.New("TextButton", {
+				Name = "Tap",
+				Text = "",
+				AutoButtonColor = false,
+				TextTransparency = 1,
+				BackgroundTransparency = 1,
+				Size = UDim2.new(1, 0, 1, 0),
+				ZIndex = zindex or 5,
+				Parent = row,
+			})
+		end
+
+		if kind == "Toggle" then
+			local value = initial == true
+			local hit = surface(5)
+			caption(title, UDim2.new(1, -50, 1, 0), UDim2.new(0, 2, 0, 0))
+			local pill = Util.New("Frame", {
+				Size = UDim2.fromOffset(30, 15),
+				Position = UDim2.new(1, -34, 0.5, -7),
+				BackgroundColor3 = Theme.Field,
+				BorderSizePixel = 0,
+				ZIndex = 6,
+				Parent = hit,
+			})
+			Util.Round(pill, 8)
+			local knob = Util.New("Frame", {
+				Size = UDim2.fromOffset(11, 11),
+				Position = UDim2.new(0, 2, 0.5, -5),
+				BackgroundColor3 = Theme.SubText,
+				BorderSizePixel = 0,
+				ZIndex = 7,
+				Parent = pill,
+			})
+			Util.Round(knob, 6)
+			local function paint(on)
+				if on then
+					pill.BackgroundColor3 = Theme.Accent
+					knob.Position = UDim2.new(1, -13, 0.5, -5)
+					knob.BackgroundColor3 = Theme.AccentText
+				else
+					pill.BackgroundColor3 = Theme.Field
+					knob.Position = UDim2.new(0, 2, 0.5, -5)
+					knob.BackgroundColor3 = Theme.SubText
+				end
+			end
+			paint(value)
+			api.set = function(next_)
+				value = next_ == true
+				paint(value)
+			end
+			hit.MouseButton1Click:Connect(function()
+				value = not value
+				paint(value)
+				if changed ~= nil then changed(value) end
+			end)
+
+		elseif kind == "Slider" then
+			local min = tonumber(props.Min) or 0
+			local max = tonumber(props.Max) or 100
+			if max <= min then max = min + 1 end
+			local step = tonumber(props.Decimals) or 1
+			if step <= 0 then step = (max - min) / 100 end
+			local suffix = tostring(props.Suffix or "")
+			local value = tonumber(initial)
+			if value == nil then value = min end
+			value = math.clamp(value, min, max)
+
+			caption(title, UDim2.new(1, -4, 0, 16), UDim2.new(0, 2, 0, 0))
+
+			-- the number itself is a field: tap it and type an exact value
+			-- the value field and the step buttons sit on the track line, so the
+			-- setting's name always keeps the full width of the row to itself
+			local box = Util.New("TextBox", {
+				Name = "Value",
+				Text = fmtNumber(value) .. suffix,
+				FontFace = UI_FONT,
+				TextSize = 12,
+				TextColor3 = Theme.Text,
+				TextXAlignment = Enum.TextXAlignment.Center,
+				PlaceholderText = "value",
+				BackgroundColor3 = Theme.Field,
+				BorderSizePixel = 0,
+				ClearTextOnFocus = false,
+				Size = UDim2.fromOffset(54, 18),
+				Position = UDim2.new(1, -56, 0, 23),
+				ZIndex = 6,
+				Parent = row,
+			})
+			Util.Round(box, 5)
+
+			local function smallButton(text, offset)
+				local button = Util.New("TextButton", {
+					Name = "Step" .. text,
+					Text = text,
+					FontFace = UI_FONT,
+					AutoButtonColor = false,
+					TextSize = 15,
+					TextColor3 = Theme.Text,
+					BackgroundColor3 = Theme.Field,
+					BorderSizePixel = 0,
+					Size = UDim2.fromOffset(22, 18),
+					Position = UDim2.new(0, offset, 0, 23),
+					ZIndex = 6,
+					Parent = row,
+				})
+				Util.Round(button, 5)
+				return button
+			end
+			local minus = smallButton("-", 2)
+			local plus = smallButton("+", 28)
+
+			local track = Util.New("TextButton", {
+				Name = "Track",
+				Text = "",
+				AutoButtonColor = false,
+				TextTransparency = 1,
+				Active = true,
+				Size = UDim2.new(1, -114, 0, 18),
+				Position = UDim2.new(0, 56, 0, 23),
+				BackgroundColor3 = Theme.Field,
+				BorderSizePixel = 0,
+				ZIndex = 4,
+				Parent = row,
+			})
+			Util.Round(track, 8)
+			local gradient = Util.New("UIGradient", {
+				Name = "Fade",
+				Rotation = 0,
+				Parent = track,
+			})
+			local knob = Util.New("Frame", {
+				Name = "Knob",
+				AnchorPoint = Vector2.new(0.5, 0),
+				Size = UDim2.fromOffset(11, 16),
+				Position = UDim2.new(0, 0, 0, 0),
+				BackgroundColor3 = Theme.Accent,
+				BorderSizePixel = 0,
+				ZIndex = 6,
+				Parent = track,
+			})
+			Util.Round(knob, 5)
+
+			local function paint(show)
+				local ratio = 0
+				if max > min then ratio = math.clamp((show - min) / (max - min), 0, 1) end
+				-- the theme colour (Settings -> Appearance) fills up to the value and
+				-- fades into black at the far end of the track
+				local accent = Theme.Accent
+				local black = Color3.new(0, 0, 0)
+				local stop = math.clamp(ratio, 0, 0.999)
+				local points = {}
+				local function push(time, color)
+					time = math.clamp(time, 0, 1)
+					if #points > 0 and time <= points[#points].Time then return end
+					points[#points + 1] = ColorSequenceKeypoint.new(time, color)
+				end
+				push(0, accent)
+				push(stop, accent)
+				push(math.min(stop + 0.35, 1), black)
+				push(1, black)
+				if #points < 2 then push(1, black) end
+				pcall(function() gradient.Color = ColorSequence.new(points) end)
+				knob.BackgroundColor3 = accent
+				knob.Position = UDim2.new(ratio, 0, 0, 0)
+				local focused = false
+				pcall(function() focused = box:IsFocused() end)
+				if not focused then
+					box.Text = fmtNumber(show) .. suffix
+				end
+			end
+			paint(value)
+
+			local function commit(next_, fire)
+				next_ = tonumber(next_)
+				if next_ == nil then return end
+				next_ = math.clamp(next_, min, max)
+				next_ = math.clamp(roundTo(next_, step), min, max)
+				local same = next_ == value
+				value = next_
+				paint(value)
+				if fire and not same and changed ~= nil then changed(value) end
+			end
+
+			local function applyAt(x)
+				local origin = track.AbsolutePosition.X
+				local span = track.AbsoluteSize.X
+				if span <= 0 then return false end
+				local ratio = math.clamp((x - origin) / span, 0, 1)
+				commit(min + ratio * (max - min), true)
+				return true
+			end
+
+			-- Several input paths on purpose: a touch drag, a plain tap and a mouse
+			-- drag all have to reach the same value, and which events a client
+			-- actually delivers for each differs between devices.
+			local dragging = false
+			track.InputBegan:Connect(function(input)
+				local kind = input.UserInputType
+				if kind == Enum.UserInputType.Touch or kind == Enum.UserInputType.MouseButton1 then
+					dragging = true
+					watchDragging()
+					dragTarget = function(x) applyAt(x) end
+					applyAt(input.Position.X)
+				end
+			end)
+			track.InputChanged:Connect(function(input)
+				local kind = input.UserInputType
+				if not dragging then return end
+				if kind == Enum.UserInputType.Touch or kind == Enum.UserInputType.MouseMovement then
+					applyAt(input.Position.X)
+				end
+			end)
+			track.InputEnded:Connect(function(input)
+				local kind = input.UserInputType
+				if kind == Enum.UserInputType.Touch or kind == Enum.UserInputType.MouseButton1 then
+					dragging = false
+					dragTarget = nil
+				end
+			end)
+			pcall(function()
+				track.MouseButton1Down:Connect(function(x)
+					dragging = true
+					watchDragging()
+					dragTarget = function(position) applyAt(position) end
+					applyAt(x)
+				end)
+				track.MouseMoved:Connect(function(x)
+					if dragging then applyAt(x) end
+				end)
+				track.MouseButton1Up:Connect(function()
+					dragging = false
+					dragTarget = nil
+				end)
+			end)
+
+			box.FocusLost:Connect(function()
+				local typed = string.gsub(box.Text, "[^%-%d%.]", "")
+				local number = tonumber(typed)
+				if number == nil then
+					paint(value)
+					return
+				end
+				commit(number, true)
+			end)
+
+			minus.MouseButton1Click:Connect(function() commit(value - step, true) end)
+			plus.MouseButton1Click:Connect(function() commit(value + step, true) end)
+
+			api.set = function(next_)
+				local number = tonumber(next_)
+				if number == nil then return end
+				value = math.clamp(number, min, max)
+				paint(value)
+			end
+			api.get = function() return value end
+
+		elseif kind == "Dropdown" then
+			local multi = props.Multi == true
+			local titles = {}
+			local byLabel = {}
+			local selected = initial
+
+			local function ingest(list)
+				titles = {}
+				byLabel = {}
+				for _, entry in ipairs(list or {}) do
+					local text, value
+					if type(entry) == "table" then
+						text = entry.Title
+						if text == nil then text = entry.Label end
+						if text == nil then text = entry.Value end
+						if text == nil then text = entry[1] end
+						value = entry.Value
+					else
+						text = entry
+					end
+					if text ~= nil then
+						text = tostring(text)
+						if value == nil then value = text end
+						table.insert(titles, text)
+						byLabel[text] = value
+					end
+				end
+			end
+			ingest(props.Items)
+
+			local function matches(candidate, text)
+				if candidate == nil then return false end
+				if tostring(candidate) == text then return true end
+				local mapped = byLabel[text]
+				if mapped ~= nil then return tostring(candidate) == tostring(mapped) end
+				return false
+			end
+
+			local function chosenLabels()
+				local out = {}
+				if multi then
+					if type(selected) == "table" then
+						for _, entry in ipairs(selected) do
+							local found = nil
+							for _, text in ipairs(titles) do
+								if matches(entry, text) then found = text break end
+							end
+							table.insert(out, found or tostring(entry))
+						end
+					end
+				else
+					for _, text in ipairs(titles) do
+						if matches(selected, text) then table.insert(out, text) break end
+					end
+					if #out == 0 and selected ~= nil then table.insert(out, tostring(selected)) end
+				end
+				return out
+			end
+
+			local hit = surface(5)
+			caption(title, UDim2.new(0.5, -6, 1, 0), UDim2.new(0, 2, 0, 0))
+			local readout = Util.Label({
+				Text = "",
+				TextSize = 12,
+				TextColor3 = Theme.SubText,
+				TextXAlignment = Enum.TextXAlignment.Right,
+				Size = UDim2.new(0.5, -8, 1, 0),
+				Position = UDim2.new(0.5, 4, 0, 0),
+				ZIndex = 4,
+				Parent = row,
+			})
+			local list = Util.New("ScrollingFrame", {
+				Name = "Options",
+				Visible = false,
+				Size = UDim2.new(1, 0, 0, 0),
+				Position = UDim2.new(0, 0, 0, height),
+				BackgroundColor3 = Theme.Field,
+				BorderSizePixel = 0,
+				CanvasSize = UDim2.new(0, 0, 0, 0),
+				AutomaticCanvasSize = Enum.AutomaticSize.Y,
+				ScrollingDirection = Enum.ScrollingDirection.Y,
+				ScrollBarThickness = 2,
+				ZIndex = 8,
+				Parent = row,
+			})
+			Util.Round(list, 6)
+			local buttons = {}
+			local open = false
+
+			local function paint()
+				local labels = chosenLabels()
+				if #labels == 0 then
+					readout.Text = "-"
+				elseif multi then
+					readout.Text = table.concat(labels, ", ")
+				else
+					readout.Text = labels[1]
+				end
+				for index, button in ipairs(buttons) do
+					local text = titles[index]
+					local on = false
+					for _, label in ipairs(labels) do
+						if label == text then on = true break end
+					end
+					button.mark.Text = on and "x" or ""
+					button.mark.TextColor3 = on and Theme.Accent or Theme.SubText
+					button.text.TextColor3 = on and Theme.Text or Theme.SubText
+				end
+			end
+
+			local function layout()
+				local shown = math.min(#titles, 6)
+				local listHeight = 0
+				if shown > 0 then listHeight = shown * 22 + 4 end
+				list.Visible = open and listHeight > 0
+				list.Size = UDim2.new(1, 0, 0, listHeight)
+				if open then
+					row.Size = UDim2.new(1, 0, 0, height + listHeight)
+				else
+					row.Size = UDim2.new(1, 0, 0, height)
+				end
+			end
+
+			local choose
+
+			local function buildList()
+				for _, button in ipairs(buttons) do
+					if button.frame ~= nil then button.frame:Destroy() end
+				end
+				buttons = {}
+				for index, text in ipairs(titles) do
+					local frame = Util.New("TextButton", {
+						Name = "Option" .. tostring(index),
+						Text = "",
+						AutoButtonColor = false,
+						BackgroundTransparency = 1,
+						Size = UDim2.new(1, 0, 0, 22),
+						Position = UDim2.new(0, 0, 0, 2 + (index - 1) * 22),
+						ZIndex = 9,
+						Parent = list,
+					})
+					local mark = Util.Label({
+						Text = "",
+						TextSize = 12,
+						TextColor3 = Theme.SubText,
+						Size = UDim2.new(0, 16, 1, 0),
+						Position = UDim2.new(0, 8, 0, 0),
+						ZIndex = 10,
+						Parent = frame,
+					})
+					local textLabel = Util.Label({
+						Text = text,
+						TextSize = 13,
+						TextColor3 = Theme.SubText,
+						Size = UDim2.new(1, -34, 1, 0),
+						Position = UDim2.new(0, 26, 0, 0),
+						ZIndex = 10,
+						Parent = frame,
+					})
+					frame.MouseButton1Click:Connect(function() choose(text) end)
+					buttons[index] = { frame = frame, mark = mark, text = textLabel }
+				end
+				paint()
+				layout()
+			end
+
+			choose = function(text)
+				if multi then
+					local current = chosenLabels()
+					local next_ = {}
+					local removed = false
+					for _, label in ipairs(current) do
+						if label == text then
+							removed = true
+						else
+							table.insert(next_, byLabel[label] or label)
+						end
+					end
+					if not removed then table.insert(next_, byLabel[text] or text) end
+					selected = next_
+					paint()
+					if changed ~= nil then changed(next_) end
+				else
+					selected = byLabel[text] or text
+					open = false
+					layout()
+					paint()
+					if changed ~= nil then changed(selected) end
+				end
+			end
+
+			hit.MouseButton1Click:Connect(function()
+				open = not open
+				layout()
+			end)
+
+			api.set = function(next_)
+				selected = next_
+				paint()
+			end
+			api.setOptions = function(list_)
+				ingest(list_)
+				buildList()
+			end
+
+			buildList()
+
+		elseif kind == "Color" then
+			local value = initial
+			if typeof(value) ~= "Color3" then value = Color3.fromRGB(255, 255, 255) end
+			local hit = surface(5)
+			caption(title, UDim2.new(1, -44, 1, 0), UDim2.new(0, 2, 0, 0))
+			local swatch = Util.New("Frame", {
+				Name = "Swatch",
+				Size = UDim2.fromOffset(24, 14),
+				Position = UDim2.new(1, -28, 0.5, -7),
+				BackgroundColor3 = value,
+				BorderSizePixel = 0,
+				ZIndex = 6,
+				Parent = hit,
+			})
+			Util.Round(swatch, 5)
+			Util.Stroke(swatch, Theme.Stroke, 1, 0)
+
+			local grid = Util.New("Frame", {
+				Name = "Swatches",
+				Visible = false,
+				Size = UDim2.new(1, 0, 0, 0),
+				Position = UDim2.new(0, 0, 0, height),
+				BackgroundColor3 = Theme.Field,
+				BorderSizePixel = 0,
+				ZIndex = 8,
+				Parent = row,
+			})
+			Util.Round(grid, 6)
+			local cells = {}
+			local open = false
+			local function layout()
+				local rows = math.ceil(#SWATCHES / 4)
+				local gridHeight = rows * 26 + 6
+				grid.Visible = open
+				grid.Size = UDim2.new(1, 0, 0, open and gridHeight or 0)
+				if open then
+					row.Size = UDim2.new(1, 0, 0, height + gridHeight)
+				else
+					row.Size = UDim2.new(1, 0, 0, height)
+				end
+			end
+			local function paint()
+				swatch.BackgroundColor3 = value
+				for _, cell in ipairs(cells) do
+					if cell.color == value then
+						cell.frame.Size = UDim2.fromOffset(24, 18)
+					else
+						cell.frame.Size = UDim2.fromOffset(22, 16)
+					end
+				end
+			end
+			for index, color in ipairs(SWATCHES) do
+				local column = (index - 1) % 4
+				local line = math.floor((index - 1) / 4)
+				local cell = Util.New("TextButton", {
+					Name = "Swatch" .. tostring(index),
+					Text = "",
+					AutoButtonColor = false,
+					Size = UDim2.fromOffset(22, 16),
+					Position = UDim2.new(0, 8 + column * 28, 0, 6 + line * 26),
+					BackgroundColor3 = color,
+					BorderSizePixel = 0,
+					ZIndex = 9,
+					Parent = grid,
+				})
+				Util.Round(cell, 4)
+				cell.MouseButton1Click:Connect(function()
+					value = color
+					paint()
+					if changed ~= nil then changed(value) end
+				end)
+				cells[index] = { frame = cell, color = color }
+			end
+			hit.MouseButton1Click:Connect(function()
+				open = not open
+				layout()
+			end)
+			api.set = function(next_)
+				if typeof(next_) == "Color3" then
+					value = next_
+					paint()
+				end
+			end
+			paint()
+
+		elseif kind == "Button" then
+			local label = tostring(props.Name or props.Title or "button")
+			local hit = Util.New("TextButton", {
+				Name = "Button",
+				Text = label,
+				FontFace = UI_FONT,
+				AutoButtonColor = false,
+				Font = Enum.Font.GothamMedium,
+				TextSize = 13,
+				TextColor3 = Theme.Text,
+				BackgroundColor3 = Theme.Field,
+				BorderSizePixel = 0,
+				Size = UDim2.new(1, 0, 0, 26),
+				ZIndex = 4,
+				Parent = row,
+			})
+			Util.Round(hit, 6)
+			api.click = function(callback)
+				if type(callback) == "function" then
+					hit.MouseButton1Click:Connect(callback)
+				end
+			end
+			api.setText = function(text)
+				hit.Text = tostring(text or "")
+			end
+
+		elseif kind == "Input" then
+			local value = initial
+			if value == nil then value = "" end
+			caption(title, UDim2.new(1, -4, 0, 15), UDim2.new(0, 2, 0, 0))
+			local box = Util.New("TextBox", {
+				Name = "Value",
+				Text = tostring(value),
+				FontFace = UI_FONT,
+				PlaceholderText = tostring(props.Placeholder or ""),
+				PlaceholderColor3 = Theme.SubText,
+				TextSize = 13,
+				TextColor3 = Theme.Text,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				BackgroundColor3 = Theme.Field,
+				BorderSizePixel = 0,
+				ClearTextOnFocus = false,
+				Size = UDim2.new(1, -4, 0, 17),
+				Position = UDim2.new(0, 2, 0, 16),
+				ZIndex = 4,
+				Parent = row,
+			})
+			Util.Round(box, 5)
+			Util.Pad(box, 0, 6, 0, 6)
+			box.FocusLost:Connect(function()
+				local text = box.Text
+				if text ~= tostring(value) then
+					value = text
+					if changed ~= nil then changed(text) end
+				end
+			end)
+			api.set = function(next_)
+				value = next_
+				box.Text = tostring(next_ or "")
+			end
+			api.setText = function(text)
+				box.Text = tostring(text or "")
+			end
+
+		elseif kind == "Divider" then
+			Util.New("Frame", {
+				Name = "Line",
+				Size = UDim2.new(1, -8, 0, 1),
+				Position = UDim2.new(0, 4, 0, 4),
+				BackgroundColor3 = Theme.Stroke,
+				BorderSizePixel = 0,
+				ZIndex = 4,
+				Parent = row,
+			})
+
+		else
+			local body = Util.Label({
+				Text = tostring(props.Name or props.Title or ""),
+				TextSize = 12,
+				TextColor3 = Theme.SubText,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextYAlignment = Enum.TextYAlignment.Top,
+				TextWrapped = (kind == "Paragraph"),
+				Size = UDim2.new(1, -4, 1, 0),
+				Position = UDim2.new(0, 2, 0, 0),
+				ZIndex = 4,
+				Parent = row,
+			})
+			api.setText = function(text)
+				body.Text = tostring(text or "")
+			end
+		end
+
+		if api.set == nil then api.set = function() end end
+		if api.setText == nil then api.setText = function() end end
+		if api.setOptions == nil then api.setOptions = function() end end
+		return api
+	end
+
+	-- One line per section and kind instead of one per control: a section whose
+	-- card the library refused would otherwise flood the console with hundreds of
+	-- identical warnings and hide everything else.
+	local ownStats = { rows = 0, sections = {}, firstTitle = nil, firstReason = nil }
+	local deadSections = 0
+
+	local function noteOwnRow(section, kind, reason)
+		section.ownRows = section.ownRows or {}
+		section.ownRows[kind] = (section.ownRows[kind] or 0) + 1
+		ownStats.rows = ownStats.rows + 1
+		ownStats.sections[section] = true
+		if ownStats.firstReason == nil and reason ~= nil then
+			ownStats.firstReason = tostring(reason)
+			ownStats.firstTitle = section.title
+		end
+	end
+
+	local function createControl(self, kind, props, initial, builder, ownOnly)
+		local content = sectionContent(self)
+		local before = childSnapshot(content)
+		local widget
+		local reason = nil
+
+		local function userChanged(value)
+			if widget == nil then return end
+			widget.value = value
+			widget:_fire(value)
+		end
+
+		props.Callback = function(first, second)
+			if widget == nil or widget.suppress then return end
+			widget.value = first
+			widget:_fire(widget.value)
+		end
+		props.OnChanged = function() end
+
+		local component
+		if ownOnly == true then
+			-- this control is always drawn by the shim (sliders, so every one of them
+			-- looks and behaves the same and none can come out dead)
+			component = nil
+		elseif self.raw ~= nil then
+			local ok, result = pcall(builder, self.raw, props)
+			if ok then
+				component = result
+			else
+				reason = tostring(result)
+			end
+		else
+			reason = "the section has no library card"
+		end
+
+		if component ~= nil and content ~= nil and newestChild(content, before) == nil then
+			component = nil
+			reason = reason or "the library drew no row"
+		end
+
+		local frame = nil
+		if component ~= nil then
+			frame = newestChild(content, before) or content
+		end
+
+		local own = nil
+		if component == nil then
+			own = ownRow(self, kind, props, initial, userChanged)
+			if own ~= nil then
+				frame = own.row
+				self.fallbackCount = (self.fallbackCount or 0) + 1
+				-- sliders are drawn by the shim on purpose, so they are not counted
+				-- as a control the library refused
+				if ownOnly ~= true then
+					noteOwnRow(self, kind, reason)
+				end
+			end
+		end
+
+		self.controlCount = (self.controlCount or 0) + 1
+		self.kinds = self.kinds or {}
+		self.kinds[kind] = (self.kinds[kind] or 0) + 1
+
+		-- Roblox can leave a stale automatic size behind after rows are added
+		-- later, which clips everything below the first few controls. Nudge the
+		-- card and its holder so the section always grows to fit its rows.
+		if self.card ~= nil then
+			self.card.AutomaticSize = Enum.AutomaticSize.None
+			self.card.AutomaticSize = Enum.AutomaticSize.Y
+		end
+		if content ~= nil then
+			content.AutomaticSize = Enum.AutomaticSize.None
+			content.AutomaticSize = Enum.AutomaticSize.Y
+		end
+
+		widget = newWidget(kind, component, frame, initial, own)
+		return widget
+	end
+
+	function Section:Toggle(props)
+		props = props or {}
+		local value = props.Value == true
+		return createControl(self, "Toggle", {
+			Name = props.Title or "toggle",
+			Default = value,
+			Flag = props.Flag,
+		}, value, function(raw, data)
+			return raw:Toggle(data)
+		end)
+	end
+
+	function Section:Slider(props)
+		props = props or {}
+		local min = tonumber(props.Min) or 0
+		local max = tonumber(props.Max) or 100
+		if max < min then min, max = max, min end
+		-- the library divides by (Max - Min) when it draws the fill, so an empty
+		-- range would produce a NaN size and the row would fail to build
+		if max <= min then max = min + 1 end
+		local value = tonumber(props.Value) or min
+		-- the library rounds to `Decimals` as an increment, not a digit count
+		local step = tonumber(props.Step)
+		if step == nil or step <= 0 then
+			local digits = tonumber(props.Decimals) or 0
+			step = (digits > 0) and (1 / (10 ^ digits)) or 1
+		end
+		return createControl(self, "Slider", {
+			Name = props.Title or "slider",
+			Min = min,
+			Max = max,
+			Default = value,
+			Decimals = step,
+			Suffix = props.Suffix or "",
+			Flag = props.Flag,
+		}, value, function(raw, data)
+			return raw:Slider(data)
+		end, true)
+	end
+
+	-- The bridge hands over { { Title = ..., Value = ... } } option tables, but
+	-- the library keys its options by the display string, so the shim keeps the
+	-- two spaces apart and translates in every direction. Sending the tables
+	-- straight through made every dropdown render as just its row label.
+	function Section:Dropdown(props)
+		props = props or {}
+		local multi = props.Multi == true
+
+		local labels = {}
+		local valueOfLabel = {}
+		local labelOfValue = {}
+
+		local function register(option)
+			local title, value
+			if type(option) == "table" then
+				title = option.Title
+				if title == nil then title = option.Label end
+				if title == nil then title = option.Value end
+				if title == nil then title = option[1] end
+				value = option.Value
+				if value == nil then value = title end
+			else
+				title = option
+				value = option
+			end
+			if title == nil then return end
+			title = tostring(title)
+			if value == nil then value = title end
+			table.insert(labels, title)
+			valueOfLabel[title] = value
+			if labelOfValue[value] == nil then labelOfValue[value] = title end
+		end
+
+		local function buildOptions(list)
+			labels = {}
+			valueOfLabel = {}
+			labelOfValue = {}
+			for _, option in ipairs(list or {}) do register(option) end
+		end
+
+		buildOptions(props.Options)
+
+		local function toLabels(value)
+			if not multi then
+				local label = labelOfValue[value]
+				if label ~= nil then return label end
+				if type(value) == "string" and valueOfLabel[value] ~= nil then return value end
+				return labels[1]
+			end
+			local set = {}
+			if type(value) == "table" then
+				for key, entry in pairs(value) do
+					if type(key) == "number" then
+						set[entry] = true
+					elseif entry == true then
+						set[key] = true
+					end
+				end
+			end
+			local out = {}
+			for _, label in ipairs(labels) do
+				if set[valueOfLabel[label]] then table.insert(out, label) end
+			end
+			return out
+		end
+
+		local function toValue(raw)
+			if not multi then
+				local value = valueOfLabel[raw]
+				if value ~= nil then return value end
+				return raw
+			end
+			-- multi selections come back as a list of labels and are handed to the
+			-- bridge as a list of values (the bridge turns that into its dict set)
+			local list = {}
+			if type(raw) == "table" then
+				for _, label in ipairs(raw) do
+					local value = valueOfLabel[label]
+					if value == nil then value = label end
+					table.insert(list, value)
+				end
+			end
+			return list
+		end
+
+		local function keyOf(value)
+			if not multi then return "v:" .. tostring(value) end
+			local parts = {}
+			if type(value) == "table" then
+				for key, entry in pairs(value) do
+					if type(key) == "number" then
+						table.insert(parts, tostring(entry))
+					elseif entry == true then
+						table.insert(parts, tostring(key))
+					end
+				end
+			end
+			table.sort(parts)
+			return "s:" .. table.concat(parts, "|")
+		end
+
+		local initial = props.Value
+		if initial == nil then
+			if multi then
+				initial = {}
+			else
+				initial = valueOfLabel[labels[1]]
+			end
+		end
+
+		local widget = createControl(self, "Dropdown", {
+			Name = props.Title or "dropdown",
+			Items = labels,
+			Default = toLabels(initial),
+			Multi = multi,
+			Flag = props.Flag,
+		}, initial, function(raw, data)
+			return raw:Dropdown(data)
+		end)
+
+		local component = widget.component
+		local dispatch = widget._fire
+
+		widget._fire = function(this, raw)
+			local value = toValue(raw)
+			this.value = value
+			-- keep the de-dupe key in step with changes the library makes itself,
+			-- so setting the value back later is not swallowed
+			this._lastKey = keyOf(value)
+			dispatch(this, value)
+		end
+
+		function widget:Set(value, silent)
+			local key = keyOf(value)
+			if key == self._lastKey then return end
+			self._lastKey = key
+			self.value = value
+			local label = toLabels(value)
+			if component ~= nil and label ~= nil and type(component.Set) == "function" then
+				self.suppress = true
+				pcall(component.Set, component, label)
+				self.suppress = false
+			end
+			if not silent then self:_fire(value) end
+		end
+
+		widget._lastKey = keyOf(initial)
+		widget.value = initial
+
+		function widget:SetOptions(list)
+			buildOptions(list)
+			if component == nil then return end
+			if type(component.Refresh) == "function" then
+				pcall(component.Refresh, component, labels)
+			elseif type(component.Clear) == "function" then
+				pcall(component.Clear, component)
+				for _, label in ipairs(labels) do pcall(component.Add, component, label) end
+			end
+		end
+
+		return widget
+	end
+
+	function Section:ColorPicker(props)
+		props = props or {}
+		local value = props.Value
+		if typeof(value) ~= "Color3" then value = Color3.fromRGB(255, 255, 255) end
+		-- the library only exposes colour pickers as a chained component of a
+		-- label row, so build the row first and hang the picker off it
+		return createControl(self, "Color", {
+			Name = props.Title or "color",
+			Default = value,
+			Alpha = props.Alpha or 0,
+			Flag = props.Flag,
+		}, value, function(raw, data)
+			local label = raw:Label(data.Name, "Left")
+			return label:Colorpicker(data)
+		end)
+	end
+
+	function Section:Button(props)
+		props = props or {}
+		local widget
+		local added
+		local function run()
+			if widget ~= nil and type(widget.clicked) == "function" then
+				task.spawn(function() pcall(widget.clicked) end)
+			end
+		end
+		widget = createControl(self, "Button", {
+			Name = props.Title or "button",
+			Flag = props.Flag,
+		}, nil, function(raw, data)
+			local group = raw:Button(data)
+			-- the library's button section is a container: the real button is added
+			if group ~= nil and type(group.Add) == "function" then
+				added = group:Add(props.Title or "button", run)
+			end
+			return group
+		end)
+		if widget.own ~= nil and type(widget.own.click) == "function" then
+			widget.own.click(run)
+		elseif widget.Frame ~= nil then
+			-- the library's button group is a container, so look for whatever in it
+			-- actually has a click event instead of assuming the row itself is one
+			local function attach(target)
+				if target == nil then return false end
+				return (pcall(function() target.MouseButton1Click:Connect(run) end))
+			end
+			if not attach(widget.Frame) then
+				local ok, descendants = pcall(function() return widget.Frame:GetDescendants() end)
+				if ok and type(descendants) == "table" then
+					for _, child in ipairs(descendants) do
+						if attach(child) then break end
+					end
+				end
+			end
+		end
+		if added ~= nil then
+			widget._setText = function(_, text)
+				pcall(added.SetText, added, tostring(text))
+			end
+		end
+		return widget
+	end
+
+	function Section:Input(props)
+		props = props or {}
+		local value = props.Value
+		if value == nil then value = "" end
+		return createControl(self, "Input", {
+			Name = props.Title or "text",
+			Default = value,
+			Placeholder = props.Placeholder or "",
+			Flag = props.Flag,
+		}, value, function(raw, data)
+			return raw:Textbox(data)
+		end)
+	end
+
+	function Section:Label(props)
+		if type(props) == "string" then props = { Text = props } end
+		props = props or {}
+		return createControl(self, "Label", {
+			Name = props.Text or "",
+			Flag = props.Flag,
+		}, props.Text, function(raw, data)
+			return raw:Label(props.Text or "", "Left")
+		end)
+	end
+
+	function Section:Paragraph(props)
+		if type(props) == "string" then props = { Text = props } end
+		props = props or {}
+		return createControl(self, "Paragraph", {
+			Name = props.Text or "",
+			Flag = props.Flag,
+		}, props.Text, function(raw, data)
+			return raw:Label(props.Text or "", "Left")
+		end)
+	end
+
+	function Section:Divider()
+		return createControl(self, "Divider", {
+			Name = "",
+		}, nil, function(raw)
+			return raw:Label("", "Left")
+		end)
+	end
+
+	local SECTION_METHODS = {
+		"Toggle", "Slider", "Dropdown", "ColorPicker", "Button", "Input", "Label", "Paragraph", "Divider",
+	}
+	for _, name in ipairs(SECTION_METHODS) do
+		local fn = Section[name]
+		Section[name] = function(self, ...)
+			local ok, result = pcall(fn, self, ...)
+			if ok then return result end
+			warn("[Oahtware/UI] section:" .. name .. " " .. tostring(result))
+			return newWidget(name, nil, sectionContent(self), nil)
+		end
+	end
+
+	--------------------------------------------------------------------------------
+	-- Grids / pages
+	--------------------------------------------------------------------------------
+	local Grid = {}
+	Grid.__index = Grid
+
+	local function columnOf(sub, side)
+		if sub == nil then return nil end
+		local columns = sub.columns
+		if columns == nil then return sub.content end
+		return (side == 2) and columns.right or columns.left
+	end
+
+	-- A section can be built from a tab, from a sub, or from a grid hanging off
+	-- either; work out the sub body it belongs to so its card lands in a body
+	-- that is actually on screen.
+	local function ownerSub(tab, sub)
+		if sub ~= nil and sub.content ~= nil then return sub end
+		if tab == nil then return nil end
+		if tab.content ~= nil then return tab end
+		local parent = tab.parent
+		if parent ~= nil and parent.content ~= nil then return parent end
+		local host = tab.subHost or (parent and parent.subHost)
+		if host ~= nil then
+			local active = (parent and parent.activeSub) or tab.activeSub
+			if active ~= nil then return active end
+			return host.subs[1]
+		end
+		return nil
+	end
+
+	-- A card the shim draws when the library will not: a titled panel with a
+	-- stacked body, so a section's rows always have somewhere to live.
+	local function makeCard(parent, title)
+		local card = Util.New("Frame", {
+			Name = "OahtwareCard",
+			Size = UDim2.new(1, 0, 0, 30),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundColor3 = Theme.Field,
+			BackgroundTransparency = 0.35,
+			BorderSizePixel = 0,
+			ZIndex = 3,
+			Parent = parent,
+		})
+		Util.Round(card, 6)
+		Util.Pad(card, 0, 8, 8, 8)
+		Util.Label({
+			Text = tostring(title or ""),
+			TextSize = 14,
+			TextColor3 = Theme.Text,
+			Size = UDim2.new(1, 0, 0, 24),
+			ZIndex = 4,
+			Parent = card,
+		})
+		local body = Util.New("Frame", {
+			Name = "Content",
+			Size = UDim2.new(1, 0, 0, 0),
+			Position = UDim2.new(0, 0, 0, 28),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 3,
+			Parent = card,
+		})
+		Util.Stack(body, 6)
+		return card, body
+	end
+
+	local function buildSection(tab, props, sub)
+		props = props or {}
+		tab.sideCounter = (tab.sideCounter or 0) + 1
+		local side = props.Side
+		if side == "right" or side == 2 then
+			side = 2
+		elseif side == "left" or side == 1 then
+			side = 1
+		else
+			side = (tab.sideCounter % 2 == 1) and 1 or 2
+		end
+
+		sub = ownerSub(tab, sub)
+
+		local columns = { left = nil, right = nil }
+		if sub ~= nil then
+			columns.left = columnOf(sub, 1)
+			columns.right = columnOf(sub, 2)
+		else
+			local source = tab.page and tab.page.ColumnsData
+			columns.left = source and source[1] and source[1].Instance or nil
+			columns.right = source and source[2] and source[2].Instance or nil
+		end
+
+		-- A one-column page cannot take a right-hand card: the library indexes
+		-- ColumnsData[2] and throws. Put the section in the column that exists.
+		if side == 2 and columns.right == nil and columns.left ~= nil then
+			side = 1
+		end
+
+		local raw
+		local ok, err = pcall(function()
+			raw = tab.page:Section({ Name = props.Title or "", Side = side })
+		end)
+		if not ok then raw = nil end
+
+		local title = props.Title or props.Name or props.Label or tab.label or "section"
+
+		local section = setmetatable({
+			raw = raw,
+			menu = tab.menu,
+			page = tab.page,
+			sec = raw,
+			title = title,
+			columns = columns,
+			side = side,
+		}, Section)
+		-- the bridge reads `sub.left` / `sub.right`; keep the old name pointing at
+		-- the very same columns
+		section.sub = columns
+
+		if raw ~= nil then
+			section.body = sectionContent(section)
+			section.card = (raw.Items and raw.Items["Section"] and raw.Items["Section"].Instance) or nil
+		end
+
+		-- The library refuses some sections on a live client (a page with one
+		-- column, a component that throws). Those used to swallow every control
+		-- they were given; now they get a card of our own in the right column.
+		if section.body == nil then
+			section.dead = true
+			section.reason = tostring(err or "the library made no card")
+			deadSections = deadSections + 1
+			if deadSections == 1 then
+				warn(string.format(
+					"[Oahtware/UI] the library refused a section (%q): %s - drawing oahtware cards instead",
+					tostring(title), section.reason
+				))
+			end
+			local target = (side == 2) and columns.right or columns.left
+			if target ~= nil then
+				section.card, section.body = makeCard(target, title)
+			end
+		end
+
+		local bucket = sub or tab
+		if bucket ~= nil then
+			bucket.sections = bucket.sections or {}
+			table.insert(bucket.sections, section)
+		end
+
+		if raw ~= nil and section.card ~= nil then
+			local target = (side == 2) and columns.right or columns.left
+			if target ~= nil then
+				section.card.Parent = target
+				section.card.LayoutOrder = #target:GetChildren()
+			end
+		end
+		return section
+	end
+
+	function Grid:AddSection(props)
+		local section = buildSection(self.tab, props, self.sub)
+		table.insert(self.sections, section)
+		return section
+	end
+
+	local Tab = {}
+	Tab.__index = Tab
+
+	function Tab:Grid(props)
+		props = props or {}
+		return setmetatable({
+			menu = self.menu,
+			page = self.page,
+			columns = props.Columns or 2,
+			sections = {},
+			tabs = self,
+			tab = self,
+		}, Grid)
+	end
+
+	function Tab:Section(props)
+		return buildSection(self, props)
+	end
+
+	-- The library only has one level of pages, so the shim draws Oahtware's sub
+	-- tabs itself: a strip at the top of the page plus one scrolling body per
+	-- sub tab. A tab with a single sub hides the strip and just shows the body.
+	local function pageFrame(tab)
+		local items = tab.page and tab.page.Items
+		local page = items and items["Page"]
+		return page and page.Instance or nil
+	end
+
+	-- The library draws its search box in the top 35px of the content area and
+	-- starts its own columns at y = 43, so the sub tab strip is placed just under
+	-- the search box instead of on top of it.
+	local STRIP_TOP = 42
+	local STRIP_HEIGHT = 28
+	local BODY_TOP = STRIP_TOP + STRIP_HEIGHT + 6
+
+	local function patchSubStrip(tab)
+		local host = tab.subHost
+		if host == nil then return end
+		local count = #host.subs
+		-- a single sub tab needs no strip: the body simply uses the full page
+		host.strip.Visible = count > 1
+		local offset = (count > 1) and BODY_TOP or STRIP_TOP
+		for _, body in ipairs(host.bodies) do
+			body.Position = UDim2.new(0, 0, 0, offset)
+			body.Size = UDim2.new(1, 0, 1, -offset)
+		end
+	end
+
+	local function selectSub(tab, sub)
+		local host = tab.subHost
+		if host == nil then return end
+		tab.activeSub = sub
+		for _, other in ipairs(host.subs) do
+			other.body.Visible = (other == sub)
+			local active = (other == sub)
+			other.button.TextColor3 = active and Theme.Text or Theme.SubText
+			other.underline.BackgroundTransparency = active and 0 or 1
+		end
+	end
+
+	local function ensureSubHost(tab)
+		if tab.subHost ~= nil then return tab.subHost end
+		local parent = pageFrame(tab)
+		if parent == nil then return nil end
+
+		local host = Util.New("Frame", {
+			Name = "OahtwareSubTabs",
+			Size = UDim2.new(1, 0, 1, 0),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 6,
+			Parent = parent,
+		})
+
+		local strip = Util.New("ScrollingFrame", {
+			Name = "Strip",
+			Size = UDim2.new(1, -16, 0, STRIP_HEIGHT),
+			Position = UDim2.new(0, 8, 0, STRIP_TOP),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			CanvasSize = UDim2.new(0, 0, 0, 0),
+			AutomaticCanvasSize = Enum.AutomaticSize.X,
+			ScrollingDirection = Enum.ScrollingDirection.X,
+			ScrollBarThickness = 0,
+			ScrollingEnabled = true,
+			ClipsDescendants = true,
+			Visible = false,
+			ZIndex = 7,
+			Parent = host,
+		})
+		local layout = Instance.new("UIListLayout")
+		layout.FillDirection = Enum.FillDirection.Horizontal
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.VerticalAlignment = Enum.VerticalAlignment.Center
+		layout.Padding = UDim.new(0, 8)
+		layout.Parent = strip
+
+		tab.subHost = { host = host, strip = strip, subs = {}, bodies = {} }
+		return tab.subHost
+	end
+
+	function Tab:Sub(props)
+		props = props or {}
+		local host = ensureSubHost(self)
+		if host == nil then
+			-- no page to draw into: degrade to sections on the tab itself
+			local parent = self
+			return {
+				Label = tostring(props.Title or props.Label or "sub"),
+				page = self.page,
+				menu = self.menu,
+				window = self.window,
+				parent = self,
+				Section = function(_, sectionProps) return buildSection(parent, sectionProps) end,
+				Grid = function(_, gridProps) return parent:Grid(gridProps) end,
+				Select = function() end,
+				Open = function() end,
+			}
+		end
+
+		local index = #host.subs + 1
+		local body = Util.New("ScrollingFrame", {
+			Name = "Sub" .. index,
+			Size = UDim2.new(1, 0, 1, 0),
+			Position = UDim2.new(0, 0, 0, 0),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			CanvasSize = UDim2.new(0, 0, 0, 0),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			ScrollingDirection = Enum.ScrollingDirection.Y,
+			ScrollBarThickness = 2,
+			ScrollBarImageColor3 = Theme.Stroke,
+			Visible = false,
+			ZIndex = 6,
+			Parent = host.host,
+		})
+		local content = Util.New("Frame", {
+			Name = "Body",
+			Size = UDim2.new(1, -10, 0, 0),
+			Position = UDim2.new(0, 6, 0, 4),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 6,
+			Parent = body,
+		})
+		-- two columns inside the body keep Oahtware's side-by-side sections
+		local leftColumn = Util.New("Frame", {
+			Name = "Left",
+			Size = UDim2.new(0.5, -4, 0, 0),
+			Position = UDim2.new(0, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 6,
+			Parent = content,
+		})
+		Util.Stack(leftColumn, 6)
+
+		local rightColumn = Util.New("Frame", {
+			Name = "Right",
+			Size = UDim2.new(0.5, -4, 0, 0),
+			Position = UDim2.new(0.5, 4, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 6,
+			Parent = content,
+		})
+		Util.Stack(rightColumn, 6)
+
+		local button = Util.New("TextButton", {
+			Name = "Tab" .. index,
+			Size = UDim2.fromOffset(0, STRIP_HEIGHT - 2),
+			AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundTransparency = 1,
+			AutoButtonColor = false,
+			Text = tostring(props.Title or props.Label or ("Tab " .. index)),
+			Font = Enum.Font.GothamMedium,
+			TextSize = 14,
+			TextColor3 = Theme.SubText,
+			LayoutOrder = index,
+			ZIndex = 8,
+			Parent = host.strip,
+		})
+		Util.Pad(button, 0, 8, 0, 8)
+		local underline = Util.New("Frame", {
+			Size = UDim2.new(1, -16, 0, 1),
+			Position = UDim2.new(0, 8, 1, -2),
+			BackgroundColor3 = Theme.Accent,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 8,
+			Parent = button,
+		})
+
+		local sub = {
+			Label = tostring(props.Title or props.Label or "sub"),
+			Title = props.Title or props.Label,
+			page = self.page,
+			menu = self.menu,
+			window = self.window,
+			parent = self,
+			body = body,
+			content = content,
+			columns = { left = leftColumn, right = rightColumn },
+			button = button,
+			underline = underline,
+		}
+
+		function sub:Section(sectionProps)
+			return buildSection(self.parent, sectionProps, self)
+		end
+		function sub:Grid(gridProps)
+			local grid = self.parent:Grid(gridProps)
+			grid.sub = self
+			return grid
+		end
+		function sub:AddTab(tabProps)
+			return self.parent:Sub(tabProps)
+		end
+		function sub:Select()
+			selectSub(self.parent, self)
+		end
+		sub.Open = sub.Select
+
+		button.MouseButton1Click:Connect(function()
+			selectSub(self, sub)
+		end)
+
+		table.insert(host.subs, sub)
+		table.insert(host.bodies, body)
+		patchSubStrip(self)
+		selectSub(self, sub)
+		return sub
+	end
+
+	function Tab:Open()
+		if self.window ~= nil then
+			pcall(function() self.window:SetVisible(true) end)
+		end
+		return self
+	end
+
+	--------------------------------------------------------------------------------
+	-- Window
+	--------------------------------------------------------------------------------
+	local Window = {}
+	Window.__index = Window
+
+	local API = {}
+	API.Util = Util
+	API.Theme = Theme
+	API.Themes = lib.Themes
+	API.Flags = lib.Flags
+	API.ThemeName = "Default"
+	API.Version = "2.0.0"
+
+	function API:Notify(text)
+		local ok, err = pcall(function()
+			lib:Notification("oahtware", tostring(text), 4)
+		end)
+		if not ok then warn("[Oahtware/UI] notify: " .. tostring(err)) end
+	end
+
+	function API:SetTheme(name)
+		if lib.Themes == nil or lib.Themes[name] == nil then return false end
+		local ok = pcall(function()
+			for key, value in lib.Themes[name] do
+				lib.Theme[key] = value
+				if lib.ChangeTheme ~= nil then lib:ChangeTheme(key, value) end
+			end
+		end)
+		if ok then API.ThemeName = name end
+		return ok
+	end
+
+	function API:Unload()
+		pcall(function() lib:Unload() end)
+	end
+
+	function API:CreateWindow(config)
+		config = config or {}
+		local raw
+		-- a touch bigger than the library's own default (770x526 / 526x350) so
+		-- cards and fields are not squeezed, clamped to the screen so the panel is
+		-- never cut off
+		local size = config.Size
+		if size == nil then
+			local camera = workspace.CurrentCamera
+			local viewport = (camera and camera.ViewportSize) or Vector2.new(1280, 720)
+			local mobile = UserInputService.TouchEnabled == true
+			local wantX = mobile and 600 or 900
+			local wantY = mobile and 410 or 600
+			local limitX = math.max(320, viewport.X - 40)
+			local limitY = math.max(240, viewport.Y - 40)
+			size = UDim2.fromOffset(math.min(wantX, limitX), math.min(wantY, limitY))
+		end
+		local ok, err = pcall(function()
+			raw = lib:Window({ Name = config.Title or "oahtware", Size = size })
+		end)
+		if not ok or raw == nil then
+			warn("[Oahtware/UI] window: " .. tostring(err or raw))
+			return nil
+		end
+
+		-- the bridge owns the menu key, so the library's own listener is parked
+		raw.IsOpen = true
+		lib.MenuKeybind = "OahtwareMenuKeyDisabled"
+
+		local main = raw.Items and raw.Items["MainFrame"] and raw.Items["MainFrame"].Instance or nil
+		local ctx = {
+			gui = lib.Holder and lib.Holder.Instance or main,
+			main = main,
+			holder = main,
+			theme = Theme,
+			library = lib,
+			window = raw,
+		}
+
+		local window = setmetatable({
+			raw = raw,
+			ctx = ctx,
+			tabs = {},
+			byTitle = {},
+			visible = true,
+		}, Window)
+
+		if config.Title ~= nil and raw.Items and raw.Items["Title"] then
+			pcall(function() raw.Items["Title"].Instance.Text = tostring(config.Title) end)
+		end
+		if config.Subtitle ~= nil and raw.Items and raw.Items["Subtitle"] then
+			pcall(function() raw.Items["Subtitle"].Instance.Text = tostring(config.Subtitle) end)
+		end
+
+		API.LastWindow = window
+		return window
+	end
+
+	function Window:GetContext()
+		return self.ctx
+	end
+
+	function Window:Tab(config)
+		config = config or {}
+		-- the bridge passes { Title = ... }; older callers pass Label / Name
+		local label = tostring(config.Label or config.Title or config.Name or "tab")
+		local ok, page = pcall(function()
+			return self.raw:Page({ Name = label, Columns = 2 })
+		end)
+		if not ok then
+			warn("[Oahtware/UI] page " .. label .. ": " .. tostring(page))
+			page = nil
+		end
+		local tab = setmetatable({
+			menu = self.menu,
+			label = label,
+			page = page,
+			window = self,
+			subs = {},
+		}, Tab)
+		table.insert(self.tabs, tab)
+		self.byTitle[string.lower(label)] = tab
+		return tab
+	end
+
+	function Window:SelectTab(name)
+		local tab = self.byTitle[string.lower(tostring(name))]
+		if tab == nil or tab.page == nil then return false end
+		pcall(function() tab.page:Show() end)
+		return true
+	end
+
+	function Window:SetVisible(visible)
+		visible = visible ~= false
+		self.visible = visible
+		pcall(function() self.raw:SetOpen(visible) end)
+		local main = self.ctx.main
+		if main ~= nil then main.Visible = visible end
+		-- The library draws its own cursor straight into the ScreenGui, so it used
+		-- to stay on screen (and the system pointer stayed hidden) while playing.
+		local ok, cursor = pcall(function() return self.raw.Items["Cursor"].Instance end)
+		if ok and cursor ~= nil then
+			pcall(function() cursor.Visible = visible end)
+		end
+		pcall(function() UserInputService.MouseIconEnabled = not visible end)
+	end
+
+	function Window:Toggle()
+		self:SetVisible(not self.visible)
+	end
+
+	function Window:SetTitle(text)
+		self.title = tostring(text)
+		local main = self.ctx.main
+		if main ~= nil then
+			local label = main:FindFirstChild("Title", true)
+			if label ~= nil then label.Text = self.title end
+		end
+	end
+
+	function Window:SetSubtitle(text)
+		self.subtitle = tostring(text)
+	end
+
+	function Window:SetTheme(name)
+		API:SetTheme(name)
+	end
+
+	-- What was actually built, tab by tab: how many sections and rows per sub tab,
+	-- and how many rows had to be drawn by the shim because the library refused
+	-- them. Printed at startup and shown in settings -> status.
+	-- One line for the whole menu: how many controls the library built, how many
+	-- the shim drew, and why - short enough that the console never has to drop it.
+	function API:RowSummary()
+		local count = 0
+		for _ in pairs(ownStats.sections) do
+			count = count + 1
+		end
+		if ownStats.rows == 0 then
+			return "every control was built by the library"
+		end
+		local text = string.format("%d controls drawn by oahtware rows in %d sections", ownStats.rows, count)
+		if deadSections > 0 then
+			text = text .. string.format(" (%d sections had no library card)", deadSections)
+		end
+		if ownStats.firstReason ~= nil then
+			text = text .. string.format(" - first reason: %s in %q", tostring(ownStats.firstReason), tostring(ownStats.firstTitle or "?"))
+		end
+		return text
+	end
+
+	function API:Describe()
+		local lines = {}
+		local window = API.LastWindow
+		if window == nil then
+			return { "ui: no window" }
+		end
+		local fallbacks = 0
+		for _, tab in ipairs(window.tabs) do
+			local subs = tab.subHost and tab.subHost.subs or {}
+			if #subs == 0 then
+				local rows = 0
+				for _, section in ipairs(tab.sections or {}) do
+					rows = rows + (section.controlCount or 0)
+					fallbacks = fallbacks + (section.fallbackCount or 0)
+				end
+				table.insert(lines, string.format("%s: %d sections, %d rows", tostring(tab.label), #(tab.sections or {}), rows))
+			else
+				local parts = {}
+				for _, sub in ipairs(subs) do
+					local sections = sub.sections or {}
+					local rows = 0
+					local kinds = {}
+					for _, section in ipairs(sections) do
+						rows = rows + (section.controlCount or 0)
+						fallbacks = fallbacks + (section.fallbackCount or 0)
+						for kind, count in pairs(section.kinds or {}) do
+							kinds[kind] = (kinds[kind] or 0) + count
+						end
+					end
+					local mix = {}
+					for _, kind in ipairs({ "Toggle", "Slider", "Dropdown", "Color", "Input", "Button" }) do
+						if kinds[kind] ~= nil then
+							table.insert(mix, string.format("%s%d", string.sub(kind, 1, 1), kinds[kind]))
+						end
+					end
+					table.insert(parts, string.format("%s %d/%d[%s]", tostring(sub.Title or sub.Label or "?"), #sections, rows, table.concat(mix, " ")))
+				end
+				table.insert(lines, string.format("%s: %s", tostring(tab.label), table.concat(parts, "  ")))
+			end
+		end
+		if fallbacks > 0 then
+			table.insert(lines, string.format("%d rows drawn by the shim (library refused them)", fallbacks))
+		end
+		return lines
+	end
+
+	--------------------------------------------------------------------------------
+	-- Floating launcher
+	--------------------------------------------------------------------------------
+	function API:CreateButton(config)
+		config = config or {}
+		local windowRaw = config.Raw and config.Raw.raw
+		if windowRaw ~= nil and windowRaw.Items ~= nil and windowRaw.Items["FloatingButton"] ~= nil then
+			-- the library already ships a floating toggle on this device
+			return nil
+		end
+		local parent = (lib.Holder and lib.Holder.Instance) or game:GetService("CoreGui")
+
+		local button = Instance.new("TextButton")
+		button.Name = "OahtwareLauncher"
+		button.Size = UDim2.fromOffset(config.Width or 104, config.Height or 34)
+		button.Position = config.Position or UDim2.new(0, 24, 0.5, -17)
+		button.BackgroundColor3 = Theme.Inline or Theme.Surface
+		button.AutoButtonColor = false
+		button.Text = tostring(config.Icon or config.Label or "Toggle")
+		button.TextColor3 = Theme.Text
+		button.Font = Enum.Font.GothamMedium
+		button.TextSize = 14
+		button.ZIndex = 50
+		button.Parent = parent
+		Util.Round(button, 10)
+		Util.Stroke(button, Theme.Stroke, 1, 0.25)
+
+		local dragged, moved, start, origin = false, false, nil, nil
+		button.InputBegan:Connect(function(input)
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1
+				and input.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
+			dragged, moved = true, false
+			start = UserInputService:GetMouseLocation()
+			origin = button.Position
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if not dragged then return end
+			if input.UserInputType ~= Enum.UserInputType.MouseMovement
+				and input.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
+			local delta = UserInputService:GetMouseLocation() - start
+			if delta.Magnitude > 4 then moved = true end
+			if moved then
+				button.Position = UDim2.new(origin.X.Scale, origin.X.Offset + delta.X, origin.Y.Scale, origin.Y.Offset + delta.Y)
+			end
+		end)
+		UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1
+				and input.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
+			if dragged and not moved and config.Window ~= nil then
+				pcall(config.Window.Toggle, config.Window)
+			end
+			dragged = false
+		end)
+
+		return {
+			Frame = button,
+			Button = button,
+			SetIcon = function(_, text) button.Text = tostring(text) end,
+			SetVisible = function(_, visible) button.Visible = visible ~= false end,
+			SetKey = function() end,
+			Destroy = function() button:Destroy() end,
+		}
+	end
+
+	return API
+end)()
+
+--=============================================================================
+-- Oahtware UI bridge: the whole feature API on top of the shim
+--=============================================================================
+--------------------------------------------------------------------------------
+-- Oahtware UI bridge
+--
+-- Oahtware's feature modules register their UI through one API:
+--   menu:AddTab{Label, Icon} : Tab, Tab:Grid{Columns}, Grid:AddSection{Title, Side}
+--   section:AddToggle/AddSlider/AddDropdown/AddColor/AddKeybind/...
+-- Every element carries a Config path into Oahtware's reactive store, and the
+-- feature logic reads those paths (and element.Value / *.ValueChanged).
+--
+-- This file re-implements that exact API on top of Oahtware's UI core so the
+-- feature modules run unchanged while the panel, rail, sub-tabs, cards and every
+-- control are drawn by the core. Config paths, profiles, per-weapon data,
+-- keybind state and automation all keep flowing through Oahtware's own store.
+--------------------------------------------------------------------------------
+do
+	local Port = {}
+	K.Port = Port
+
+	local Players = game:GetService("Players")
+	local UserInputService = game:GetService("UserInputService")
+	local RunService = game:GetService("RunService")
+	local LocalPlayer = Players.LocalPlayer
+
+	local unpack = table.unpack
+
+	Port.Report = { Tabs = 0, Sections = 0, Elements = 0, Failures = {}, Warnings = {} }
+	Port.Ready = false
+	Port.CurrentMenu = nil
+
+	local function warnOnce(message)
+		local list = Port.Report.Warnings
+		if list[message] then return end
+		list[message] = true
+		warn("[Oahtware/UI] " .. tostring(message))
+	end
+
+	local function fail(where, err)
+		local record = { Where = where, Error = tostring(err) }
+		table.insert(Port.Report.Failures, record)
+		warn(string.format("[Oahtware/UI] %s failed: %s", tostring(where), tostring(err)))
+		return record
+	end
+	Port.Fail = fail
+
+	Port.Safe = function(where, fn, ...)
+		if type(fn) ~= "function" then return false, "not a function" end
+		local results = table.pack(pcall(fn, ...))
+		if not results[1] then
+			fail(where, results[2])
+			return false, results[2]
+		end
+		return true, unpack(results, 2, results.n)
+	end
+
+	--------------------------------------------------------------------------------
+	-- Tiny signal (ValueChanged / Changed / Clicked / ShowInListChanged)
+	--------------------------------------------------------------------------------
+	local Signal = {}
+	Signal.__index = Signal
+
+	function Signal.new()
+		return setmetatable({ _handlers = {} }, Signal)
+	end
+
+	function Signal:Connect(callback)
+		local record = { Connected = true, Callback = callback }
+		table.insert(self._handlers, record)
+		function record.Disconnect()
+			if not record.Connected then return end
+			record.Connected = false
+			local handlers = self._handlers
+			for index = #handlers, 1, -1 do
+				if handlers[index] == record then
+					table.remove(handlers, index)
+				end
+			end
+		end
+		return record
+	end
+
+	function Signal:Once(callback)
+		local connection
+		connection = self:Connect(function(...)
+			connection:Disconnect()
+			callback(...)
+		end)
+		return connection
+	end
+
+	function Signal:Fire(...)
+		for _, record in ipairs(table.clone(self._handlers)) do
+			if record.Connected then
+				local ok, err = pcall(record.Callback, ...)
+				if not ok then
+					warn("[Oahtware/UI] signal handler error: " .. tostring(err))
+				end
+			end
+		end
+	end
+
+	function Signal:DisconnectAll()
+		for _, record in ipairs(self._handlers) do
+			record.Connected = false
+		end
+		table.clear(self._handlers)
+	end
+
+	Port.Signal = Signal
+
+	--------------------------------------------------------------------------------
+	-- Trove-alike (the settings builder expects Add/Connect/Extend/Clean)
+	--------------------------------------------------------------------------------
+	local Trove = {}
+	Trove.__index = Trove
+
+	function Trove.new()
+		return setmetatable({ _items = {}, _children = {} }, Trove)
+	end
+
+	function Trove:Add(item)
+		table.insert(self._items, item)
+		return item
+	end
+
+	function Trove:Connect(signal, callback)
+		if type(signal) ~= "table" and typeof(signal) ~= "RBXScriptSignal" then return nil end
+		local connection
+		local ok, result = pcall(function() return signal:Connect(callback) end)
+		if not ok or result == nil then return nil end
+		connection = result
+		table.insert(self._items, connection)
+		return connection
+	end
+
+	function Trove:Extend()
+		local child = Trove.new()
+		table.insert(self._children, child)
+		return child
+	end
+
+	function Trove:Clean()
+		for _, child in ipairs(self._children) do
+			pcall(function() child:Clean() end)
+		end
+		table.clear(self._children)
+		for index = #self._items, 1, -1 do
+			local item = self._items[index]
+			self._items[index] = nil
+			pcall(function()
+				if typeof(item) == "Instance" then
+					item:Destroy()
+				elseif type(item) == "table" and item.Disconnect then
+					item:Disconnect()
+				elseif type(item) == "table" and item.Destroy then
+					item:Destroy()
+				end
+			end)
+		end
+	end
+
+	function Trove:Destroy()
+		self:Clean()
+	end
+
+	Port.Trove = Trove
+
+	--------------------------------------------------------------------------------
+	-- Config helpers (Oahtware reactive store adapter)
+	--------------------------------------------------------------------------------
+	local function configGet(menu, path)
+		if menu == nil or path == nil or menu._config == nil then return nil end
+		local ok, value = pcall(menu._config.Get, menu._config, path)
+		if ok then return value end
+		return nil
+	end
+
+	local function configSet(menu, path, value)
+		if menu == nil or path == nil or menu._config == nil then return false end
+		return (pcall(menu._config.Set, menu._config, path, value))
+	end
+
+	local function configChanged(menu, path, callback)
+		if menu == nil or path == nil or menu._config == nil then return nil end
+		local ok, signal = pcall(menu._config.Changed, menu._config, path)
+		if not ok or signal == nil then return nil end
+		local okConnect, connection = pcall(function() return signal:Connect(callback) end)
+		if okConnect then return connection end
+		return nil
+	end
+
+	local KEY_LABELS = {
+		[Enum.UserInputType.MouseButton1] = "MB1",
+		[Enum.UserInputType.MouseButton2] = "MB2",
+		[Enum.UserInputType.MouseButton3] = "MB3",
+		[Enum.KeyCode.LeftShift] = "LShift",
+		[Enum.KeyCode.RightShift] = "RShift",
+		[Enum.KeyCode.LeftControl] = "LCtrl",
+		[Enum.KeyCode.RightControl] = "RCtrl",
+		[Enum.KeyCode.LeftAlt] = "LAlt",
+		[Enum.KeyCode.RightAlt] = "RAlt",
+	}
+
+	local function isEnumItem(value)
+		if value == nil then return false end
+		local kind = typeof(value)
+		if kind == "EnumItem" then return true end
+		if realType == nil then end
+		if type(value) == "userdata" then return true end
+		if type(value) == "table" and value.Name ~= nil and value.EnumType ~= nil then return true end
+		return false
+	end
+
+	local function keyToState(key)
+		if not isEnumItem(key) then return nil end
+		local enumName = tostring(key.EnumType or ""):gsub("^Enum%.", "")
+		if enumName == "" then return nil end
+		return enumName .. "." .. tostring(key.Name)
+	end
+
+	local function stateToKey(value)
+		if isEnumItem(value) then return value end
+		if type(value) ~= "string" then return nil end
+		local enumName, itemName = string.match(value, "([%w_]+)%.([%w_]+)$")
+		if enumName == nil then return nil end
+		local okBucket, bucket = pcall(function() return Enum[enumName] end)
+		if not okBucket or bucket == nil then return nil end
+		local okItem, item = pcall(function() return bucket[itemName] end)
+		if okItem then return item end
+		return nil
+	end
+	Port.KeyToState = keyToState
+	Port.StateToKey = stateToKey
+
+	local function keyName(value)
+		if value == nil then return "none" end
+		local label = KEY_LABELS[value]
+		if label ~= nil then return label end
+		if value == Enum.KeyCode.Unknown then return "none" end
+		return tostring(value.Name or value)
+	end
+	Port.KeyName = keyName
+
+	local function pathKey(path)
+		if type(path) == "string" then return path end
+		if type(path) ~= "table" then return nil end
+		local parts = {}
+		for index, part in ipairs(path) do
+			parts[index] = tostring(part)
+		end
+		return table.concat(parts, "/")
+	end
+
+	-- Colors -------------------------------------------------------------------
+	-- Oahtware stores solid colors as Color3 and gradients as ColorSequence.
+	-- Elements always expose { Rgb = Color3, Alpha = 0..1, Stops = {...} }.
+	local function sequenceToColor(value)
+		if typeof(value) == "Color3" then return value end
+		if typeof(value) == "ColorSequence" then
+			local keypoints = value.Keypoints
+			local first = keypoints[1]
+			return first and first.Value or Color3.new(1, 1, 1)
+		end
+		return nil
+	end
+
+	local function decodeColor(config, alpha)
+		local rgb = sequenceToColor(config)
+		if rgb == nil then return nil end
+		local resolvedAlpha = 1
+		if type(alpha) == "number" then
+			resolvedAlpha = math.clamp(1 - alpha, 0, 1)
+		end
+		return { Rgb = rgb, Alpha = resolvedAlpha, Stops = {} }
+	end
+
+	local function encodeColor(menu, element, value)
+		local gradient = element._gradient
+		local rgb = value.Rgb or Color3.new(1, 1, 1)
+		if gradient then
+			configSet(menu, element._path, ColorSequence.new(rgb))
+		else
+			configSet(menu, element._path, rgb)
+		end
+		if element._alphaPath ~= nil then
+			configSet(menu, element._alphaPath, math.clamp(1 - (value.Alpha or 1), 0, 1))
+		end
+	end
+
+	Port.ConfigGet = configGet
+	Port.ConfigSet = configSet
+	Port.DecodeColor = decodeColor
+
+	--------------------------------------------------------------------------------
+	-- Glyphs for the category rail (Oahtware passes rbxassetid icons, which the
+	-- rail cannot render, so each area gets a clean text glyph)
+	--------------------------------------------------------------------------------
+	local GLYPHS = {
+		combat = "✦", aimbot = "◎", ["silent aim"] = "✧", ragebot = "✵",
+		["fire assist"] = "⚡", ["weapon handling"] = "✚", ["hit feedback"] = "◈",
+		visuals = "◉", ["player esp"] = "▣", crosshair = "✛", ["weapon visuals"] = "⌖",
+		["camera & screen"] = "▭", ["sound esp"] = "♫", ["world esp"] = "◍",
+		player = "☰", movement = "➤", ["movement recorder"] = "◴", character = "☺",
+		["identity spoofing"] = "◐", cosmetics = "✿", presets = "▤", overview = "☰",
+		skins = "▦", wraps = "▩", charms = "❖", finishers = "✹",
+		automation = "⚙", ["match flow"] = "⇄", ["auto loadout"] = "▗",
+		["in-match automation"] = "↻", detection = "☍",
+		world = "◒", textures = "▨", lighting = "☀", ["post processing"] = "◑",
+		["sky & weather"] = "☁", settings = "⚒", theme = "◈", general = "☰",
+		["config profiles"] = "▤", lua = "⌨", ["rage"] = "✵", misc = "✱",
+	}
+	Port.Glyph = function(label)
+		local key = string.lower(tostring(label or ""))
+		return GLYPHS[key] or "◆"
+	end
+
+	--------------------------------------------------------------------------------
+	-- Row proxy: feature code talks to `element.Row` like the old renderer's row
+	-- object (SetVisible / SetLabel / SetTooltip / IsVisible / Realize) while the
+	-- underlying object is a plain UI-core row frame.
+	--------------------------------------------------------------------------------
+	local function installTooltip(element, frame)
+		local menu = element and element.menu
+		local ctx = menu and menu.ctx
+		if ctx == nil or frame == nil then return nil end
+		local text = nil
+		local label = nil
+		local function hide()
+			if label ~= nil then
+				label:Destroy()
+				label = nil
+			end
+		end
+		local function show()
+			if text == nil or label ~= nil then return end
+			local Util = K.OahtwareUI.Util
+			label = Util.New("TextLabel", {
+				Size = UDim2.fromOffset(math.clamp(#tostring(text) * 5.6 + 12, 60, 260), 20),
+				BackgroundColor3 = ctx.theme.Elevated,
+				Text = tostring(text),
+				TextSize = 10,
+				TextColor3 = ctx.theme.SubText,
+				TextWrapped = true,
+				ZIndex = 90,
+				Parent = ctx.main,
+			})
+			Util.Round(label, 5)
+			Util.Stroke(label, ctx.theme.Stroke, 1, 0.2)
+			local position = UserInputService:GetMouseLocation()
+			local origin = ctx.main.AbsolutePosition
+			label.Position = UDim2.fromOffset(position.X - origin.X + 12, position.Y - origin.Y + 16)
+		end
+		pcall(function() frame.MouseEnter:Connect(show) end)
+		pcall(function() frame.MouseLeave:Connect(hide) end)
+		return function(value) text = value end
+	end
+
+	local function rowProxy(frame, element)
+		if frame == nil then return nil end
+		local setTooltip = nil
+		local proxy = {}
+		local special = {
+			SetVisible = function(_, visible)
+				pcall(function() frame.Visible = visible ~= false end)
+			end,
+			IsVisible = function()
+				return frame.Visible ~= false
+			end,
+			Realize = function() end,
+			SetLabel = function(_, text)
+				if element ~= nil and element.SetTitle ~= nil then
+					pcall(element.SetTitle, element, text)
+				end
+			end,
+			SetText = function(_, text)
+				if element ~= nil and element.SetText ~= nil then
+					pcall(element.SetText, element, text)
+				end
+			end,
+			SetTooltip = function(_, text)
+				if setTooltip == nil then setTooltip = installTooltip(element, frame) end
+				if setTooltip ~= nil then setTooltip(text) end
+			end,
+			Frame = frame,
+			Element = element,
+			Instance = frame,
+		}
+		table.insert(element and element._handlers or {}, true)
+		setmetatable(proxy, {
+			__index = function(_, key)
+				local direct = special[key]
+				if direct ~= nil then return direct end
+				local value = frame[key]
+				if type(value) == "function" then
+					return function(_, ...) return value(frame, ...) end
+				end
+				return value
+			end,
+			__newindex = function(_, key, value)
+				frame[key] = value
+			end,
+			__tostring = function()
+				return tostring(frame)
+			end,
+		})
+		return proxy
+	end
+	Port.RowProxy = rowProxy
+
+	--------------------------------------------------------------------------------
+	-- Element base
+	--------------------------------------------------------------------------------
+	local Element = {}
+	Element.__index = Element
+
+	function Element.new(kind, menu, section, props)
+		props = props or {}
+		local element = setmetatable({
+			Kind = kind,
+			Label = props.Label or props.Title or kind,
+			Tooltip = props.Tooltip,
+			menu = menu,
+			section = section,
+			Value = nil,
+			ValueChanged = Signal.new(),
+			Changed = Signal.new(),
+			Clicked = Signal.new(),
+			ShowInListChanged = Signal.new(),
+			_handlers = {},
+			_locked = false,
+			_applying = false,
+			_path = props.Config,
+			_alphaPath = props.Transparency,
+			_gradient = props.Gradient ~= nil,
+			_onChanged = props.OnChanged,
+			_confirm = props.Confirm == true,
+			_confirmAt = 0,
+			_lastValue = nil,
+		}, Element)
+		Port.Report.Elements = Port.Report.Elements + 1
+		return element
+	end
+
+	function Element:_Fire(value)
+		self.Value = value
+		self._lastValue = value
+		self.ValueChanged:Fire(value)
+		self.Changed:Fire(value)
+		if type(self._onChanged) == "function" then
+			task.spawn(function()
+				local ok, err = pcall(self._onChanged, value)
+				if not ok then
+					warn("[Oahtware/UI] OnChanged error: " .. tostring(err))
+				end
+			end)
+		end
+	end
+
+	function Element:SetActionEnabled(enabled)
+		self._actionEnabled = enabled ~= false
+		if self.pageButton ~= nil then
+			if enabled == false then
+				pcall(function() self.pageButton:Lock() end)
+			else
+				pcall(function() self.pageButton:Unlock() end)
+			end
+		end
+		return self
+	end
+
+	function Element:OnFirstOpen(callback)
+		if self._firstOpenHooks == nil then self._firstOpenHooks = {} end
+		table.insert(self._firstOpenHooks, callback)
+		return self
+	end
+
+	function Element:SetItems(items)
+		return self:SetOptions(items)
+	end
+
+	function Element:SetEnabled(enabled)
+		return self:SetVisible(enabled)
+	end
+
+	function Element:_SetValue(value)
+		self._applying = true
+		local ok, err = pcall(self._apply, value)
+		self._applying = false
+		self.Value = self._read()
+		if not ok then
+			warn("[Oahtware/UI] apply error: " .. tostring(err))
+		end
+		return self.Value
+	end
+
+	-- Public API every element exposes ---------------------------------------
+	function Element:Set(value, silent)
+		local ok, err = pcall(self._set, value, silent == true)
+		if not ok then
+			warn("[Oahtware/UI] element Set error: " .. tostring(err))
+		end
+		return self
+	end
+
+	function Element:Get()
+		local ok, value = pcall(self._read)
+		if ok then return value end
+		return self.Value
+	end
+
+	function Element:OnChanged(callback)
+		self._onChanged = callback
+		return self
+	end
+
+	function Element:SetTitle(text)
+		if self._titleLabel then
+			pcall(function() self._titleLabel.Text = tostring(text) end)
+		end
+		return self
+	end
+
+	Element.SetLabel = Element.SetTitle
+
+	function Element:SetText(text)
+		if self._setText then
+			pcall(self._setText, tostring(text))
+		end
+		return self
+	end
+
+	function Element:SetVisible(visible)
+		if self.Row then
+			pcall(function() self.Row.Visible = visible ~= false end)
+		end
+		return self
+	end
+
+	function Element:SetOptions(options)
+		if self._setOptions then
+			local ok, err = pcall(self._setOptions, options)
+			if not ok then warn("[Oahtware/UI] SetOptions error: " .. tostring(err)) end
+		else
+			warnOnce("SetOptions is not supported on " .. tostring(self.Kind))
+		end
+		return self
+	end
+
+	function Element:SetFeatureEnabled(enabled)
+		self._featureEnabled = enabled ~= false
+		if self._refreshKeybind then pcall(self._refreshKeybind) end
+		return self
+	end
+
+	function Element:SetShowInList(show, silent)
+		self.ShowInList = show ~= false
+		if not silent then self.ShowInListChanged:Fire(self.ShowInList) end
+		return self
+	end
+
+	function Element:SetActive(active)
+		self.Active = active == true
+		if self._refreshKeybind then pcall(self._refreshKeybind) end
+		return self
+	end
+
+	function Element:Lock()
+		self._locked = true
+		return self
+	end
+
+	function Element:Unlock()
+		self._locked = false
+		return self
+	end
+
+	function Element:Connect(signal, callback)
+		if type(signal) == "table" and signal.Connect then
+			return signal:Connect(callback)
+		end
+		return nil
+	end
+
+	function Element:Destroy()
+		if self.Row then
+			pcall(function() self.Row:Destroy() end)
+		end
+		for _, connection in ipairs(self._handlers) do
+			pcall(function() connection:Disconnect() end)
+		end
+	end
+
+	--------------------------------------------------------------------------------
+	-- Unknown-method absorbers: a ported module must never take the menu down
+	-- because a control kind the bridge does not model is poked at.
+	--------------------------------------------------------------------------------
+	local function unknownMethod(scope, key)
+		local warned = false
+		return function(...)
+			if not warned then
+				warned = true
+				warnOnce(string.format("%s has no method '%s' (ignored)", scope, tostring(key)))
+			end
+			return nil
+		end
+	end
+
+	local function addFallback(scope, class, allowAdd)
+		class.__index = function(self, key)
+			local value = rawget(class, key)
+			if value ~= nil then return value end
+			-- Only absorb *method* lookups (Capitalised). Anything else is a
+			-- property read and must stay nil so `if element.someFlag then`
+			-- keeps working.
+			if type(key) ~= "string" or string.match(key, "^%u") == nil then
+				return nil
+			end
+			local placeholder
+			if allowAdd and type(key) == "string" and string.sub(key, 1, 3) == "Add" then
+				placeholder = function(_, props)
+					warnOnce(string.format("%s has no control kind '%s' (placeholder created)", scope, tostring(key)))
+					return Element.new(key, self.menu, self, props or {})
+				end
+			else
+				placeholder = unknownMethod(scope, key)
+			end
+			rawset(class, key, placeholder)
+			return placeholder
+		end
+	end
+
+	--------------------------------------------------------------------------------
+	-- Config plumbing: hydrate from the store, write back on user input
+	--------------------------------------------------------------------------------
+	local function bindElement(element, props, hydrate)
+		element._path = props.Config
+		local path = element._path
+		if path == nil then
+			return
+		end
+		local initial = configGet(element.menu, path)
+		if initial ~= nil then
+			element._applying = true
+			pcall(hydrate, initial, true)
+			element._applying = false
+		end
+		local connection = configChanged(element.menu, path, function(value)
+			if element._applying then return end
+			hydrate(value, true)
+		end)
+		if connection then
+			table.insert(element._handlers, connection)
+		end
+	end
+
+	--------------------------------------------------------------------------------
+	-- Reusable "section-like" object (groups + multi-sections use it)
+	--------------------------------------------------------------------------------
+	local Section = {}
+
+	local function ctxOf(section)
+		if section.sec ~= nil and section.sec.ctx ~= nil then return section.sec.ctx end
+		if section.menu ~= nil then return section.menu.ctx end
+		return K.OahtwareUI.Theme and nil
+	end
+	Port.CtxOf = ctxOf
+	Section.__index = Section
+
+	Port.Section = Section
+
+	--------------------------------------------------------------------------------
+	-- Toggle
+	--------------------------------------------------------------------------------
+	function Section:AddToggle(props)
+		props = props or {}
+		local element = Element.new("Toggle", self.menu, self, props)
+		local widget
+		local ok, err = pcall(function()
+			widget = self.sec:Toggle({
+				Title = props.Label or "toggle",
+				Value = props.Default == true,
+				Flag = props.Config and pathKey(props.Config) or nil,
+			})
+		end)
+		if not ok then
+			fail("AddToggle(" .. tostring(props.Label) .. ")", err)
+			return element
+		end
+
+		element.widget = widget
+		element.Row = rowProxy(widget.Frame, element)
+		element._titleLabel = widget.Frame and widget.Frame:FindFirstChildWhichIsA("TextLabel")
+
+		local function apply(value)
+			widget:Set(value == true)
+		end
+		local function read()
+			return widget:Get() == true
+		end
+
+		element._apply = apply
+		element._read = read
+		element._set = function(value, silent)
+			element._applying = true
+			widget:Set(value == true)
+			element._applying = false
+			element.Value = widget:Get() == true
+			if not silent then
+				configSet(element.menu, element._path, element.Value)
+				element:_Fire(element.Value)
+			end
+		end
+
+		widget:OnChanged(function(value)
+			if element._applying then
+				element.Value = value == true
+				return
+			end
+			configSet(element.menu, element._path, value == true)
+			element:_Fire(value == true)
+		end)
+
+		bindElement(element, props, function(value)
+			apply(value)
+			element.Value = read()
+		end)
+
+		element.Value = read()
+		return element
+	end
+
+	--------------------------------------------------------------------------------
+	-- Slider
+	--------------------------------------------------------------------------------
+	function Section:AddSlider(props)
+		props = props or {}
+		local element = Element.new("Slider", self.menu, self, props)
+		local min = tonumber(props.Min) or 0
+		local max = tonumber(props.Max) or 100
+		if max < min then min, max = max, min end
+		local step = tonumber(props.Step)
+		local decimals = props.Decimals
+		if decimals == nil then
+			if step ~= nil and step < 1 then decimals = 2 else decimals = 0 end
+		end
+		local widget
+		local ok, err = pcall(function()
+			widget = self.sec:Slider({
+				Title = props.Label or "slider",
+				Min = min,
+				Max = max,
+				Step = step,
+				Decimals = decimals,
+				Suffix = props.Suffix,
+				Value = tonumber(props.Default) or min,
+				Flag = props.Config and pathKey(props.Config) or nil,
+			})
+		end)
+		if not ok then
+			fail("AddSlider(" .. tostring(props.Label) .. ")", err)
+			return element
+		end
+
+		element.widget = widget
+		element.Row = rowProxy(widget.Frame, element)
+
+		element._apply = function(value)
+			local number = tonumber(value)
+			if number ~= nil then
+				widget:Set(number)
+			end
+		end
+		element._read = function() return widget:Get() end
+		element._set = function(value, silent)
+			element._applying = true
+			widget:Set(tonumber(value) or min)
+			element._applying = false
+			element.Value = widget:Get()
+			if not silent then
+				configSet(element.menu, element._path, element.Value)
+				element:_Fire(element.Value)
+			end
+		end
+
+		widget:OnChanged(function(value)
+			if element._applying then
+				element.Value = value
+				return
+			end
+			configSet(element.menu, element._path, value)
+			element:_Fire(value)
+		end)
+
+		bindElement(element, props, function(value)
+			element._apply(value)
+			element.Value = element._read()
+		end)
+
+		element.Value = element._read()
+		return element
+	end
+
+	--------------------------------------------------------------------------------
+	-- Dropdown (single + multi)
+	--------------------------------------------------------------------------------
+	local function normalizeOptions(props)
+		local raw = props.Options or props.Items or {}
+		if type(props.GetOptions) == "function" then
+			local ok, fetched = pcall(props.GetOptions)
+			if ok and type(fetched) == "table" then raw = fetched end
+		end
+		local labels = props.Labels
+		local options = {}
+		for _, option in ipairs(raw) do
+			if type(option) == "table" then
+				table.insert(options, { Title = option.Title or option[1] or tostring(option.Value or option[1]), Value = option.Value or option.Title or option[1] })
+			else
+				local title = labels and labels[option] or option
+				table.insert(options, { Title = tostring(title), Value = option })
+			end
+		end
+		return options
+	end
+
+	function Section:AddDropdown(props)
+		props = props or {}
+		local element = Element.new("Dropdown", self.menu, self, props)
+		local options = normalizeOptions(props)
+		local widget
+		local ok, err = pcall(function()
+			widget = self.sec:Dropdown({
+				Title = props.Label or "dropdown",
+				Options = options,
+				Value = props.Default,
+				Flag = props.Config and pathKey(props.Config) or nil,
+			})
+		end)
+		if not ok then
+			fail("AddDropdown(" .. tostring(props.Label) .. ")", err)
+			return element
+		end
+
+		element.widget = widget
+		element.Row = rowProxy(widget.Frame, element)
+
+		element._apply = function(value)
+			widget:Set(value)
+		end
+		element._read = function() return widget:Get() end
+		element._set = function(value, silent)
+			element._applying = true
+			widget:Set(value)
+			element._applying = false
+			element.Value = widget:Get()
+			if not silent then
+				configSet(element.menu, element._path, value)
+				element:_Fire(value)
+			end
+		end
+		element._setOptions = function(list)
+			options = normalizeOptions({ Options = list })
+			widget:SetOptions(options)
+		end
+
+		widget:OnChanged(function(value)
+			if element._applying then
+				element.Value = value
+				return
+			end
+			configSet(element.menu, element._path, value)
+			element:_Fire(value)
+		end)
+
+		bindElement(element, props, function(value)
+			widget:Set(value)
+			element.Value = widget:Get()
+		end)
+
+		if props.Default ~= nil and element._path == nil then
+			widget:Set(props.Default)
+		end
+		element.Value = widget:Get()
+		return element
+	end
+
+	function Section:AddMultiDropdown(props)
+		props = props or {}
+		local element = Element.new("MultiDropdown", self.menu, self, props)
+		local options = normalizeOptions(props)
+		local widget
+		local ok, err = pcall(function()
+			widget = self.sec:Dropdown({
+				Title = props.Label or "multiselect",
+				Multi = true,
+				Options = options,
+				Flag = props.Config and pathKey(props.Config) or nil,
+			})
+		end)
+		if not ok then
+			fail("AddMultiDropdown(" .. tostring(props.Label) .. ")", err)
+			return element
+		end
+
+		element.widget = widget
+		element.Row = rowProxy(widget.Frame, element)
+
+		-- Multi values live in the store as dictionary sets: { [option] = true }
+		local function toArray(value)
+			local array = {}
+			if type(value) == "table" then
+				for key, flag in pairs(value) do
+					if flag == true and type(key) == "string" then
+						table.insert(array, key)
+					elseif type(key) == "number" then
+						table.insert(array, flag)
+					end
+				end
+			end
+			return array
+		end
+
+		local function toDict(array)
+			local dict = {}
+			for _, value in ipairs(array or {}) do
+				dict[value] = true
+			end
+			if next(dict) == nil then
+				dict = {}
+			end
+			return dict
+		end
+
+		element._apply = function(value)
+			widget:Set(toArray(value))
+		end
+		element._read = function() return toDict(widget:Get()) end
+		element._set = function(value, silent)
+			element._applying = true
+			widget:Set(toArray(value))
+			element._applying = false
+			element.Value = toDict(widget:Get())
+			if not silent then
+				configSet(element.menu, element._path, element.Value)
+				element:_Fire(element.Value)
+			end
+		end
+		element._setOptions = function(list)
+			options = normalizeOptions({ Options = list })
+			widget:SetOptions(options)
+		end
+
+		widget:OnChanged(function(value)
+			if element._applying then
+				element.Value = toDict(value)
+				return
+			end
+			local dict = toDict(value)
+			configSet(element.menu, element._path, dict)
+			element:_Fire(dict)
+		end)
+
+		bindElement(element, props, function(value)
+			widget:Set(toArray(value))
+			element.Value = toDict(widget:Get())
+		end)
+
+		if props.Default ~= nil and element._path == nil then
+			widget:Set(toArray(props.Default))
+		end
+		element.Value = toDict(widget:Get())
+		return element
+	end
+
+	--------------------------------------------------------------------------------
+	-- Color (color picker + optional alpha slider)
+	--------------------------------------------------------------------------------
+	function Section:AddColor(props)
+		props = props or {}
+		local element = Element.new("Color", self.menu, self, props)
+		local initial = decodeColor(configGet(self.menu, props.Config), props.Transparency and configGet(self.menu, props.Transparency) or nil)
+		if initial == nil and type(props.Default) == "table" then
+			initial = { Rgb = props.Default.Rgb or Color3.new(1, 1, 1), Alpha = props.Default.Alpha or 1, Stops = props.Default.Stops or {} }
+		end
+		if initial == nil then
+			initial = { Rgb = Color3.fromRGB(255, 255, 255), Alpha = 1, Stops = {} }
+		end
+
+		local picker
+		local ok, err = pcall(function()
+			picker = self.sec:ColorPicker({
+				Title = props.Label or "color",
+				Value = initial.Rgb,
+				Flag = props.Config and (pathKey(props.Config) .. "/rgb") or nil,
+			})
+		end)
+		if not ok then
+			fail("AddColor(" .. tostring(props.Label) .. ")", err)
+			return element
+		end
+
+		element.widget = picker
+		element.Row = rowProxy(picker.Frame, element)
+		element.Value = initial
+
+		local alphaWidget
+		if props.Transparency ~= nil or (props.Alpha ~= nil and props.Alpha ~= false) then
+			local alpha = initial.Alpha
+			local okAlpha, created = pcall(function()
+				return self.sec:Slider({
+					Title = (props.Label or "color") .. " opacity",
+					Min = 0,
+					Max = 1,
+					Step = 0.01,
+					Decimals = 2,
+					Value = alpha,
+				})
+			end)
+			if okAlpha then
+				alphaWidget = created
+				alphaWidget:OnChanged(function(value)
+					if element._applying then return end
+					local current = { Rgb = element.Value.Rgb, Alpha = value, Stops = {} }
+					element.Value = current
+					encodeColor(element.menu, element, current)
+					element:_Fire(current)
+				end)
+			end
+		end
+
+		element._apply = function(value)
+			local decoded = type(value) == "table" and value or decodeColor(value)
+			if decoded == nil then return end
+			if decoded.Rgb then picker:Set(decoded.Rgb) end
+			if alphaWidget and decoded.Alpha then alphaWidget:Set(decoded.Alpha) end
+		end
+		element._read = function()
+			local rgb = picker:Get()
+			local alpha = alphaWidget and alphaWidget:Get() or element.Value.Alpha or 1
+			return { Rgb = rgb, Alpha = alpha, Stops = {} }
+		end
+		element._set = function(value, silent)
+			element._applying = true
+			element._apply(value)
+			element._applying = false
+			element.Value = element._read()
+			if not silent then
+				encodeColor(element.menu, element, element.Value)
+				element:_Fire(element.Value)
+			end
+		end
+
+		picker:OnChanged(function(color)
+			if element._applying then return end
+			local value = { Rgb = color, Alpha = element.Value.Alpha or 1, Stops = {} }
+			element.Value = value
+			encodeColor(element.menu, element, value)
+			element:_Fire(value)
+		end)
+
+		if props.Config ~= nil then
+			local connection = configChanged(self.menu, props.Config, function(value)
+				if not element._applying then element._apply(value) end
+			end)
+			if connection then table.insert(element._handlers, connection) end
+			if props.Transparency ~= nil then
+				local alphaConnection = configChanged(self.menu, props.Transparency, function(value)
+					if element._applying or type(value) ~= "number" then return end
+					local current = { Rgb = element.Value.Rgb, Alpha = math.clamp(1 - value, 0, 1), Stops = {} }
+					element.Value = current
+					if alphaWidget then alphaWidget:Set(current.Alpha) end
+				end)
+				if alphaConnection then table.insert(element._handlers, alphaConnection) end
+			end
+		end
+
+		return element
+	end
+
+	--------------------------------------------------------------------------------
+	-- Button
+	--------------------------------------------------------------------------------
+	function Section:AddButton(props)
+		props = props or {}
+		local element = Element.new("Button", self.menu, self, props)
+		local widget
+		local ok, err = pcall(function()
+			widget = self.sec:Button({ Title = props.Label or "button" })
+		end)
+		if not ok then
+			fail("AddButton(" .. tostring(props.Label) .. ")", err)
+			return element
+		end
+
+		element.widget = widget
+		element.Row = rowProxy(widget.Frame, element)
+		element._setText = function(text) widget:SetText(text) end
+		element._apply = function(value) element.Value = value end
+		element._read = function() return element.Value end
+		element._set = function(value) element.Value = value end
+
+		local original = props.Label or "button"
+		widget:OnClicked(function()
+			if element._locked then return end
+			if element._confirm then
+				local now = os.clock()
+				if now - (element._confirmAt or 0) > 3 then
+					element._confirmAt = now
+					widget:SetText("click again to confirm")
+					task.delay(3, function()
+						if element._confirmAt == now then
+							widget:SetText(original)
+						end
+					end)
+					return
+				end
+				element._confirmAt = 0
+				widget:SetText(original)
+			end
+			element.Clicked:Fire()
+			if type(props.OnClick) == "function" then
+				task.spawn(function()
+					local okClick, errClick = pcall(props.OnClick)
+					if not okClick then
+						warn("[Oahtware/UI] button error: " .. tostring(errClick))
+					end
+				end)
+			end
+		end)
+
+		return element
+	end
+
+	--------------------------------------------------------------------------------
+	-- Text box
+	--------------------------------------------------------------------------------
+	function Section:AddTextBox(props)
+		props = props or {}
+		local element = Element.new("TextBox", self.menu, self, props)
+		local current = configGet(self.menu, props.Config)
+		if type(current) ~= "string" then current = type(props.Default) == "string" and props.Default or "" end
+		local widget
+		local ok, err = pcall(function()
+			widget = self.sec:Input({
+				Title = props.Label or "text",
+				Placeholder = props.Placeholder or "type here",
+				Value = current,
+				CommitOnBlur = props.FocusLostOnly == true,
+			})
+		end)
+		if not ok then
+			fail("AddTextBox(" .. tostring(props.Label) .. ")", err)
+			return element
+		end
+
+		element.widget = widget
+		element.Row = rowProxy(widget.Frame, element)
+		element.Value = current
+
+		element._apply = function(value)
+			widget:Set(tostring(value or ""))
+		end
+		element._read = function() return widget:Get() end
+		element._set = function(value, silent)
+			element._applying = true
+			widget:Set(tostring(value or ""))
+			element._applying = false
+			element.Value = widget:Get()
+			if not silent then
+				configSet(element.menu, element._path, element.Value)
+				element:_Fire(element.Value)
+			end
+		end
+
+		widget:OnChanged(function(value)
+			if element._applying then
+				element.Value = value
+				return
+			end
+			configSet(element.menu, element._path, value)
+			element:_Fire(value)
+		end)
+
+		bindElement(element, props, function(value)
+			widget:Set(tostring(value or ""))
+			element.Value = widget:Get()
+		end)
+
+		element.Value = widget:Get()
+		return element
+	end
+
+	Section.AddInput = Section.AddTextBox
+
+	--------------------------------------------------------------------------------
+	-- Label / Divider
+	--------------------------------------------------------------------------------
+	function Section:AddLabel(props)
+		props = props or {}
+		local element = Element.new("Label", self.menu, self, props)
+		local widget
+		local ok, err = pcall(function()
+			widget = self.sec:Label({ Text = props.Label or "" })
+		end)
+		if not ok then
+			fail("AddLabel", err)
+			return element
+		end
+		element.widget = widget
+		element.Row = rowProxy(widget.Frame, element)
+		element._apply = function() end
+		element._read = function() return props.Label end
+		element._set = function(value) widget:SetText(tostring(value or "")) end
+		element._setText = function(text) widget:SetText(text) end
+		return element
+	end
+
+	function Section:AddParagraph(props)
+		props = props or {}
+		local element = Element.new("Paragraph", self.menu, self, props)
+		local ok, err = pcall(function()
+			local widget = self.sec:Paragraph({ Text = props.Label or props.Text or "" })
+			element.widget = widget
+			element.Row = widget and rowProxy(widget.Frame, element)
+			element._setText = function(text) widget:SetText(text) end
+		end)
+		if not ok then fail("AddParagraph", err) end
+		element._apply = function() end
+		element._read = function() return props.Label end
+		element._set = function(value)
+			if element._setText then element._setText(tostring(value or "")) end
+		end
+		return element
+	end
+
+	function Section:AddDivider(props)
+		props = props or {}
+		local element = Element.new("Divider", self.menu, self, props)
+		local ok, err = pcall(function()
+			local widget = self.sec:Divider()
+			element.Row = widget and rowProxy(widget.Frame, element)
+		end)
+		if not ok then fail("AddDivider", err) end
+		element._apply = function() end
+		element._read = function() return nil end
+		element._set = function() end
+		return element
+	end
+
+	--------------------------------------------------------------------------------
+	-- Range slider -> two linked sliders ({ Min, Max } in the store)
+	--------------------------------------------------------------------------------
+	function Section:AddRangeSlider(props)
+		props = props or {}
+		local element = Element.new("RangeSlider", self.menu, self, props)
+		local min = tonumber(props.Min) or 0
+		local max = tonumber(props.Max) or 100
+		local step = tonumber(props.Step)
+		local stored = configGet(self.menu, props.Config)
+		local lowValue = type(stored) == "table" and tonumber(stored.Min) or (type(props.Default) == "table" and props.Default.Min) or min
+		local highValue = type(stored) == "table" and tonumber(stored.Max) or (type(props.Default) == "table" and props.Default.Max) or max
+
+		local low, high
+		local ok, err = pcall(function()
+			low = self.sec:Slider({
+				Title = (props.Label or "range") .. " min",
+				Min = min, Max = max, Step = step, Value = lowValue,
+			})
+			high = self.sec:Slider({
+				Title = (props.Label or "range") .. " max",
+				Min = min, Max = max, Step = step, Value = highValue,
+			})
+		end)
+		if not ok then
+			fail("AddRangeSlider(" .. tostring(props.Label) .. ")", err)
+			return element
+		end
+
+		element.widget = low
+		element.Row = rowProxy(low.Frame, element)
+		element.Value = { Min = lowValue, Max = highValue }
+
+		local function commit(silent)
+			local value = { Min = low:Get(), Max = high:Get() }
+			element.Value = value
+			if not silent then
+				configSet(element.menu, element._path, value)
+				element:_Fire(value)
+			end
+		end
+
+		element._apply = function(value)
+			if type(value) ~= "table" then return end
+			if value.Min ~= nil then low:Set(tonumber(value.Min)) end
+			if value.Max ~= nil then high:Set(tonumber(value.Max)) end
+		end
+		element._read = function() return { Min = low:Get(), Max = high:Get() } end
+		element._set = function(value, silent)
+			element._applying = true
+			element._apply(value)
+			element._applying = false
+			commit(silent)
+		end
+
+		low:OnChanged(function()
+			if element._applying then return end
+			commit(false)
+		end)
+		high:OnChanged(function()
+			if element._applying then return end
+			commit(false)
+		end)
+
+		bindElement(element, props, function(value) element._apply(value); element.Value = element._read() end)
+		return element
+	end
+
+	--------------------------------------------------------------------------------
+	-- Keybind: { Key = EnumItem, Mode = string } with live State in the store
+	--------------------------------------------------------------------------------
+	local MODE_HOLD, MODE_TOGGLE, MODE_ALWAYS = "Hold", "Toggle", "Always"
+
+	function Section:AddKeybind(props)
+		props = props or {}
+		local element = Element.new("Keybind", self.menu, self, props)
+		local modes = props.Modes or { MODE_HOLD, MODE_TOGGLE, MODE_ALWAYS }
+
+		local configMap = props.ConfigMap or {}
+		local keyPath = configMap.Key or (props.Config and (function()
+			local path = table.clone(props.Config)
+			table.insert(path, "Bind")
+			return path
+		end)())
+		local modePath = configMap.Mode or (props.Config and (function()
+			local path = table.clone(props.Config)
+			table.insert(path, "Kind")
+			return path
+		end)())
+		local activePath = configMap.Active or (props.Config and (function()
+			local path = table.clone(props.Config)
+			table.insert(path, "State")
+			return path
+		end)())
+
+		-- Resolve current values out of the store -----------------------------
+		local function readStore(path, fallback)
+			local value = configGet(self.menu, path)
+			if value == nil then return fallback end
+			return value
+		end
+
+		local bindValue = readStore(keyPath, props.Default and props.Default.Key or nil)
+		if bindValue == "None" then bindValue = nil end
+		if not isEnumItem(bindValue) then bindValue = nil end
+
+		local modeValue = readStore(modePath, props.Default and props.Default.Mode or modes[1] or MODE_TOGGLE)
+		if type(modeValue) ~= "string" then modeValue = modes[1] or MODE_TOGGLE end
+
+		element.Value = { Key = bindValue, Mode = modeValue }
+		element.ShowInList = props.InKeybindList == true
+		element.ListLabel = props.ListLabel or props.Label or "Keybind"
+		element.Active = readStore(activePath, false) == true
+
+		-- Row -----------------------------------------------------------------
+		local Util = K.OahtwareUI.Util
+		local ctx = ctxOf(self)
+		local theme = ctx.theme
+		local bodyFrame = (self.sec and self.sec.body) or ctx.main
+		local row = Util.New("TextButton", {
+			Size = UDim2.new(1, 0, 0, 26),
+			BackgroundColor3 = theme.Surface,
+			BackgroundTransparency = 1,
+			AutoButtonColor = false,
+			Text = "",
+			ZIndex = 4,
+		})
+		Util.Round(row, 6)
+		row.Parent = bodyFrame
+		element.Row = rowProxy(row, element)
+		element._handlers = element._handlers or {}
+
+		local title = Util.Label({
+			Size = UDim2.new(1, -110, 1, 0),
+			Position = UDim2.new(0, 6, 0, 0),
+			Text = props.Label or props.ListLabel or "keybind",
+			TextSize = 12,
+			TextColor3 = theme.Text,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			ZIndex = 5,
+			Parent = row,
+		})
+		element._titleLabel = title
+
+		local keyButton = Util.New("TextButton", {
+			Size = UDim2.fromOffset(48, 18),
+			Position = UDim2.new(1, -52, 0.5, 0),
+			AnchorPoint = Vector2.new(0, 0.5),
+			BackgroundColor3 = theme.Field,
+			AutoButtonColor = false,
+			Text = "",
+			ZIndex = 5,
+			Parent = row,
+		})
+		Util.Round(keyButton, 5)
+		Util.Stroke(keyButton, theme.Stroke, 1, 0.15)
+		local keyLabel = Util.Label({
+			Size = UDim2.new(1, 0, 1, 0),
+			Text = "none",
+			TextSize = 10,
+			TextColor3 = theme.SubText,
+			TextXAlignment = Enum.TextXAlignment.Center,
+			ZIndex = 5,
+			Parent = keyButton,
+		})
+
+		local modeButton = Util.New("TextButton", {
+			Size = UDim2.fromOffset(46, 18),
+			Position = UDim2.new(1, -102, 0.5, 0),
+			AnchorPoint = Vector2.new(0, 0.5),
+			BackgroundColor3 = theme.Field,
+			AutoButtonColor = false,
+			Text = "",
+			ZIndex = 5,
+			Parent = row,
+		})
+		Util.Round(modeButton, 5)
+		Util.Stroke(modeButton, theme.Stroke, 1, 0.15)
+		local modeLabel = Util.Label({
+			Size = UDim2.new(1, 0, 1, 0),
+			Text = tostring(modeValue),
+			TextSize = 10,
+			TextColor3 = theme.SubText,
+			TextXAlignment = Enum.TextXAlignment.Center,
+			ZIndex = 5,
+			Parent = modeButton,
+		})
+
+		local function render()
+			keyLabel.Text = keyName(element.Value.Key)
+			modeLabel.Text = tostring(element.Value.Mode)
+			local active = element.Active == true
+			keyButton.BackgroundColor3 = active and theme.Accent or theme.Field
+			keyLabel.TextColor3 = active and theme.AccentText or theme.SubText
+		end
+
+		-- Store writes --------------------------------------------------------
+		local function persistKey()
+			if keyPath ~= nil then configSet(self.menu, keyPath, element.Value.Key) end
+		end
+		local function persistMode()
+			if modePath ~= nil then configSet(self.menu, modePath, element.Value.Mode) end
+		end
+
+		local function setActive(active)
+			element.Active = active == true
+			render()
+			if activePath ~= nil then
+				local record = configGet(self.menu, activePath)
+				-- Mutate the stored table in place so feature code that holds the
+				-- same reference (cfg.Keybind.State) sees the change immediately.
+				if type(record) == "table" then
+					record.State = element.Active
+				else
+					configSet(self.menu, activePath, element.Active)
+				end
+			end
+			return element.Active
+		end
+
+		element._refreshKeybind = function()
+			if element._featureEnabled == false then
+				setActive(false)
+				return
+			end
+			if element.Value.Mode == MODE_ALWAYS then
+				setActive(true)
+			end
+			render()
+		end
+
+		element._apply = function(value)
+			if type(value) ~= "table" then return end
+			if value.Key == "None" then
+				element.Value.Key = nil
+			elseif value.Key ~= nil and isEnumItem(value.Key) then
+				element.Value.Key = value.Key
+			end
+			if type(value.Mode) == "string" then
+				element.Value.Mode = value.Mode
+			end
+			if value.State ~= nil then
+				element.Active = value.State == true
+			end
+			if type(value.Bind) == "string" then
+				local ok, enum = pcall(function() return Enum.KeyCode[value.Bind] end)
+				if ok and enum then element.Value.Key = enum end
+			end
+			render()
+		end
+		element._read = function() return element.Value end
+		element._set = function(value, silent)
+			element._apply(value)
+			if not silent then
+				persistKey()
+				persistMode()
+				element:_Fire({ Key = element.Value.Key, Mode = element.Value.Mode })
+			end
+		end
+
+		-- Input ---------------------------------------------------------------
+		local capturing = false
+		local function beginCapture()
+			if element._locked then return end
+			capturing = true
+			keyLabel.Text = "..."
+			task.delay(6, function()
+				if capturing then
+					capturing = false
+					render()
+				end
+			end)
+		end
+
+		keyButton.MouseButton1Click:Connect(beginCapture)
+		local function pressedKey(input)
+			local kind = input.UserInputType
+			if kind == Enum.UserInputType.Keyboard then return input.KeyCode end
+			if kind == Enum.UserInputType.MouseButton1
+				or kind == Enum.UserInputType.MouseButton2
+				or kind == Enum.UserInputType.MouseButton3 then
+				return kind
+			end
+			return nil
+		end
+
+		table.insert(element._handlers, UserInputService.InputBegan:Connect(function(input, processed)
+			if processed then return end
+			local detected = pressedKey(input)
+			if capturing and detected ~= nil then
+				capturing = false
+				element.Value.Key = detected
+				persistKey()
+				element:_Fire({ Key = element.Value.Key, Mode = element.Value.Mode })
+				render()
+				return
+			end
+			if element.Value.Key == nil or detected == nil then return end
+			if detected ~= element.Value.Key then return end
+			if element._featureEnabled == false then return end
+			if element.Value.Mode == MODE_HOLD then
+				setActive(true)
+			elseif element.Value.Mode == MODE_TOGGLE then
+				setActive(not element.Active)
+			elseif element.Value.Mode == MODE_ALWAYS then
+				setActive(true)
+			else
+				-- Tap / Shoot Hold / anything custom: momentary press
+				setActive(true)
+				task.delay(0.12, function()
+					if element.Value.Mode ~= MODE_TOGGLE and element.Value.Mode ~= MODE_HOLD then
+						setActive(false)
+					end
+				end)
+			end
+		end))
+
+		table.insert(element._handlers, UserInputService.InputEnded:Connect(function(input)
+			local detected = pressedKey(input)
+			if detected == nil or element.Value.Key == nil then return end
+			if detected ~= element.Value.Key then return end
+			if element.Value.Mode == MODE_HOLD then
+				setActive(false)
+			end
+		end))
+
+		modeButton.MouseButton1Click:Connect(function()
+			local current = element.Value.Mode
+			local index = 1
+			for position, mode in ipairs(modes) do
+				if mode == current then index = position end
+			end
+			element.Value.Mode = modes[index % #modes + 1]
+			persistMode()
+			if element.Value.Mode == MODE_ALWAYS then
+				setActive(true)
+			elseif current == MODE_ALWAYS then
+				setActive(false)
+			end
+			render()
+			element:_Fire({ Key = element.Value.Key, Mode = element.Value.Mode })
+		end)
+
+		-- React to external config edits (menu keybind, profiles, auto-load)
+		if keyPath ~= nil then
+			local connection = configChanged(self.menu, keyPath, function(value)
+				if isEnumItem(value) then
+					element.Value.Key = value
+					render()
+				end
+			end)
+			if connection then table.insert(element._handlers, connection) end
+		end
+		if activePath ~= nil then
+			local connection = configChanged(self.menu, activePath, function(value)
+				-- A table means the whole keybind record changed; a boolean is State.
+				if type(value) == "table" and value.State ~= nil then
+					element.Active = value.State == true
+					render()
+				end
+			end)
+			if connection then table.insert(element._handlers, connection) end
+		end
+
+		render()
+		if element.Value.Mode == MODE_ALWAYS then
+			setActive(true)
+		end
+		return element
+	end
+
+	--------------------------------------------------------------------------------
+	-- Group (child of a section, shown/hidden by a source element)
+	--------------------------------------------------------------------------------
+	function Section:AddGroup(props)
+		props = props or {}
+		local Util = K.OahtwareUI.Util
+		local ctx = ctxOf(self)
+		local holder = Util.New("Frame", {
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundColor3 = ctx.theme.Field,
+			BackgroundTransparency = 1,
+			ZIndex = 4,
+			Parent = (self.sec and self.sec.body) or ctx.main,
+		})
+		Util.Pad(holder, 2, 0, 2, 8)
+		Util.Stack(holder, 0)
+
+		local group = setmetatable({
+			menu = self.menu,
+			sec = setmetatable({
+				ctx = self.sec.ctx,
+				sub = self.sec.sub,
+				card = self.sec.card,
+				body = holder,
+				order = 0,
+			}, getmetatable(self.sec)),
+			Kind = "Group",
+		}, Section)
+
+		local source = props.Source
+		local option = props.Option
+		local function predicate(value)
+			if option ~= nil then
+				if type(value) == "string" then return value == option end
+				if type(value) == "table" then
+					return value[option] == true or table.find(value, option) ~= nil
+				end
+				return false
+			end
+			return value == true
+		end
+
+		local function refresh()
+			if source == nil then
+				holder.Visible = true
+				return
+			end
+			local value
+			if type(source) == "table" and source.Get then
+				value = source:Get()
+			elseif type(source) == "table" then
+				value = source.Value
+			end
+			holder.Visible = predicate(value)
+		end
+
+		if type(source) == "table" and source.ValueChanged and source.ValueChanged.Connect then
+			source.ValueChanged:Connect(refresh)
+		end
+		refresh()
+
+		return group
+	end
+
+	--------------------------------------------------------------------------------
+	-- Misc element kinds the ported UI has to accept
+	--------------------------------------------------------------------------------
+	function Section:AddMultiSection(props)
+		props = props or {}
+		local titles = props.Titles or { props.Title or "section" }
+		local created = {}
+		for index, title in ipairs(titles) do
+			local child = self.grid:AddSection({ Title = title, Side = props.Side })
+			created[index] = child
+		end
+		return unpack(created)
+	end
+
+	function Section:AddPage(props)
+		props = props or {}
+		local element = Element.new("Page", self.menu, self, props)
+		if props.Label or props.Title then
+			self:AddLabel({ Label = (props.Title or props.Label) })
+		end
+		if props.Description then
+			self:AddLabel({ Label = props.Description })
+		end
+		if props.ActionText then
+			element.pageButton = self:AddButton({
+				Label = props.ActionText,
+				Confirm = props.Confirmation ~= nil,
+				OnClick = props.OnAction,
+			})
+		end
+		if type(props.OnOpen) == "function" then
+			task.spawn(function() pcall(props.OnOpen) end)
+		end
+		return element
+	end
+
+	function Section:AddList(props)
+		props = props or {}
+		local element = self:AddDropdown({
+			Label = props.Label,
+			Options = props.Options or {},
+			Config = props.Config,
+			Default = props.SelectFirst and (props.Options or {})[1] or nil,
+			OnChanged = props.OnChanged,
+		})
+		element.Kind = "List"
+		return element
+	end
+
+	Section.AddMultiList = Section.AddMultiDropdown
+	Section.AddOrderedList = Section.AddList
+
+	function Section:AddSkinChanger(props)
+		props = props or {}
+		local element = Element.new("SkinChanger", self.menu, self, props)
+		element._apply = function() end
+		element._read = function() return element.Value end
+		element._set = function(value) element.Value = value end
+		self:AddLabel({ Label = "Skin browser runs below (loaded by the cosmetics module)" })
+		return element
+	end
+
+	function Section:AddCustom(build, ...)
+		local Util = K.OahtwareUI.Util
+		local holder = Util.New("Frame", {
+			Size = UDim2.new(1, 0, 0, 120),
+			BackgroundTransparency = 1,
+			ZIndex = 4,
+			Parent = self.sec.body,
+		})
+		if type(build) == "function" then
+			local ok, err = pcall(build, holder, ...)
+			if not ok then warnOnce("custom section builder error: " .. tostring(err)) end
+		end
+		return { Frame = holder, Kind = "Custom" }
+	end
+
+	function Section:Connect(signal, callback)
+		if type(signal) == "table" and signal.Connect then
+			return signal:Connect(callback)
+		end
+		return nil
+	end
+
+	for _, method in ipairs({ "SetVisible", "SetTitle", "SetText", "SetOptions", "Set", "Get", "OnChanged" }) do
+		if Section[method] == nil then
+			Section[method] = function() return nil end
+		end
+	end
+
+	--------------------------------------------------------------------------------
+	-- Grid (Oahtware's two column container)
+	--------------------------------------------------------------------------------
+	local Grid = {}
+	Grid.__index = Grid
+
+	function Grid.new(tab, props)
+		return setmetatable({ menu = tab.menu, tab = tab, columns = (props and props.Columns) or 2, sections = {} }, Grid)
+	end
+
+	function Grid:AddSection(props)
+		props = props or {}
+		local section = Section.new(self, props)
+		Port.Report.Sections = Port.Report.Sections + 1
+		return section
+	end
+
+	-- Oahtware builds several sections in one call and takes them back as
+	-- multiple return values (local a, b = grid:AddMultiSection{...}), so this
+	-- has to unpack instead of returning a list - a list silently cost every
+	-- section after it its controls.
+	function Grid:AddMultiSection(props)
+		props = props or {}
+		local list = props.Titles or props.Sections or props.Subsections or { props.Title or "section" }
+		local created = {}
+		for index, entry in ipairs(list) do
+			local title = entry
+			local side = props.Side
+			if type(entry) == "table" then
+				title = entry.Title or entry.Name or entry.Label
+				side = entry.Side or props.Side
+			end
+			created[index] = self:AddSection({ Title = title, Side = side })
+		end
+		return unpack(created)
+	end
+
+	function Grid:Connect(signal, callback)
+		if type(signal) == "table" and signal.Connect then
+			return signal:Connect(callback)
+		end
+		return nil
+	end
+
+	Port.Grid = Grid
+
+	--------------------------------------------------------------------------------
+	-- Tab (root category or sub tab)
+	--------------------------------------------------------------------------------
+	local Tab = {}
+	Tab.__index = Tab
+
+	function Tab.new(menu, config, parent)
+		config = config or {}
+		local label = config.Label or config.Title or "tab"
+		local self = setmetatable({
+			menu = menu,
+			Label = label,
+			Icon = config.Icon,
+			Description = config.Description,
+			parent = parent,
+			subs = {},
+			grids = {},
+		}, Tab)
+
+		if parent == nil then
+			local ok, category = pcall(function()
+				return menu.window:Tab({ Title = label, Icon = Port.Glyph(label) })
+			end)
+			if not ok then
+				fail("AddTab(" .. tostring(label) .. ")", category)
+				return self
+			end
+			self.category = category
+			self.owner = category
+			table.insert(menu._tabs, self)
+		else
+			local ok, sub = pcall(function()
+				return parent.owner:Sub({ Title = label })
+			end)
+			if not ok then
+				fail("AddTab(" .. tostring(label) .. ")", sub)
+				return self
+			end
+			self.sub = sub
+			self.owner = sub
+			table.insert(parent.subs, self)
+		end
+		Port.Report.Tabs = Port.Report.Tabs + 1
+		return self
+	end
+
+	function Tab:AddTab(config)
+		return Tab.new(self.menu, config, self)
+	end
+
+	function Tab:Grid(props)
+		local grid = Grid.new(self, props)
+		table.insert(self.grids, grid)
+		return grid
+	end
+
+	function Tab:Open()
+		local menu = self.menu
+		pcall(function()
+			menu.window:SelectTab(self.parent and self.parent.Label or self.Label)
+			if self.sub and self.sub.Select then self.sub:Select() end
+		end)
+		pcall(function() menu.window:SetVisible(true) end)
+		return self
+	end
+
+	Tab.Select = Tab.Open
+	Tab.Activate = Tab.Open
+
+	function Tab:AddSettingsTab()
+		return self.menu:AddSettingsTab()
+	end
+
+	Port.Tab = Tab
+
+	--------------------------------------------------------------------------------
+	-- Section instance factory
+	--------------------------------------------------------------------------------
+	function Section.new(grid, props)
+		props = props or {}
+		local menu = grid.menu
+		local tab = grid.tab
+		local sec
+		local ok, err = pcall(function()
+			sec = tab.owner:Section({ Title = props.Title or "" })
+		end)
+		if not ok then
+			fail("AddSection(" .. tostring(props.Title) .. ")", err)
+			-- Fall back to a detached section bound to a scratch card so the
+			-- remaining elements of this module still build.
+			sec = nil
+		end
+		if sec ~= nil then
+			-- Honour Oahtware's Side = left / right / full instead of the core's
+			-- automatic alternation.
+			local side = props.Side
+			if side == "left" or side == "right" then
+				local sub = sec.sub
+				local column = side == "left" and sub.left or sub.right
+				if column ~= nil and sec.card ~= nil then
+					sec.card.Parent = column
+					local position = 0
+					for _, child in ipairs(column:GetChildren()) do
+						if child:IsA("GuiObject") then position = position + 1 end
+					end
+					sec.card.LayoutOrder = position
+				end
+			end
+		end
+
+		local section = setmetatable({
+			menu = menu,
+			tab = tab,
+			grid = grid,
+			sec = sec,
+			Title = props.Title,
+			Side = props.Side,
+			Kind = "Section",
+		}, Section)
+		if sec ~= nil then
+			table.insert(grid.sections, section)
+		else
+			table.insert(Port.Report.Failures, { Where = "Section " .. tostring(props.Title), Error = "no card" })
+		end
+		return section
+	end
+
+	-- Every control builder runs inside a pcall: one bad control must not take
+	-- the rest of its category down with it.
+	local GUARDED = {
+		"AddToggle", "AddSlider", "AddDropdown", "AddMultiDropdown", "AddColor",
+		"AddButton", "AddTextBox", "AddInput", "AddLabel", "AddParagraph",
+		"AddDivider", "AddRangeSlider", "AddKeybind", "AddGroup", "AddPage",
+		"AddList", "AddMultiList", "AddOrderedList", "AddSkinChanger", "AddCustom",
+	}
+	for _, name in ipairs(GUARDED) do
+		local original = Section[name]
+		if type(original) == "function" then
+			Section[name] = function(self, props, ...)
+				local results = table.pack(pcall(original, self, props, ...))
+				if results[1] then
+					return unpack(results, 2, results.n)
+				end
+				fail(string.format("%s(%s)", name, tostring(props and (props.Label or props.Title) or "")), results[2])
+				if name == "AddGroup" then
+					return setmetatable({ menu = self.menu, sec = self.sec, Kind = "Group" }, Section)
+				end
+				return Element.new(name, self.menu, self, props or {})
+			end
+		end
+	end
+
+	-- Install absorbers now that every class table exists -----------------------
+	addFallback("element", Element, false)
+	addFallback("section", Section, true)
+	addFallback("grid", Grid, false)
+	addFallback("tab", Tab, false)
+
+	--------------------------------------------------------------------------------
+	-- Menu
+	--------------------------------------------------------------------------------
+	local Menu = {}
+	Menu.__index = Menu
+	Port.Menu = Menu
+	Port.MenuClass = Menu
+
+	function Menu.new(options)
+		options = options or {}
+		local library = K.OahtwareUI
+		if library == nil then
+			error("Oahtware UI library is not available")
+		end
+
+		local self = setmetatable({}, Menu)
+		self.Title = options.Title or "oahtware"
+		self.Directory = options.Directory
+		self._config = options.Config
+		self._persistence = options.Persistence
+		self._colorAnimation = options.ColorAnimation
+		self._state = options.State
+		self._stateData = options.StateData
+		self._onUnload = options.OnUnload
+		self._trove = Trove.new()
+		self._tabs = {}
+		self._overlays = {}
+		self._openOverlays = {}
+		self._searchSections = {}
+		self.Visible = false
+		self.Dragging = false
+		self.Keybind = Enum.KeyCode.Insert
+		self._watermarkUsername = LocalPlayer and LocalPlayer.Name or "username"
+		self._watermarkEnabled = true
+
+		local stateData = self._stateData
+		if stateData ~= nil then
+			if stateData.ShowWatermark ~= nil then
+				self._watermarkEnabled = stateData.ShowWatermark ~= false
+			end
+			if stateData.Keybind ~= nil then
+				local key = nil
+				if type(stateData.Keybind) == "string" then
+					key = stateToKey(stateData.Keybind)
+						or stateToKey("KeyCode." .. tostring(stateData.Keybind))
+				else
+					key = stateToKey(stateData.Keybind)
+				end
+				if key ~= nil then self.Keybind = key end
+			end
+		end
+
+		local window = library:CreateWindow({
+			Title = "oahtware",
+			Subtitle = "rivals",
+		})
+		self.window = window
+		self.ctx = window:GetContext()
+		self.Visible = true
+
+		-- Menu keybind is owned by the bridge so it can be re-bound at runtime
+		-- (keyboard keys and mouse buttons both work).
+		self._trove:Connect(UserInputService.InputBegan, function(input, processed)
+			if processed then return end
+			local key = self.Keybind
+			if key == nil then return end
+			local matches = false
+			if input.UserInputType == Enum.UserInputType.Keyboard then
+				matches = input.KeyCode == key
+			else
+				matches = input.UserInputType == key
+			end
+			if matches then
+				self:SetVisible(not self.Visible)
+			end
+		end)
+
+		-- Watermark (replaces the old chrome's watermark module) --------------
+		local Util = library.Util
+		local watermark = Util.New("TextButton", {
+			Size = UDim2.fromOffset(150, 22),
+			Position = UDim2.new(1, -168, 0, 14),
+			BackgroundColor3 = self.ctx.theme.Panel,
+			BackgroundTransparency = 0.15,
+			AutoButtonColor = false,
+			Text = "",
+			ZIndex = 30,
+			Parent = self.ctx.main,
+		})
+		Util.Round(watermark, 6)
+		Util.Stroke(watermark, self.ctx.theme.Stroke, 1, 0.2)
+		local watermarkLabel = Util.Label({
+			Size = UDim2.new(1, -12, 1, 0),
+			Position = UDim2.new(0, 6, 0, 0),
+			Text = "oahtware · " .. tostring(self._watermarkUsername),
+			TextSize = 10,
+			TextColor3 = self.ctx.theme.SubText,
+			TextXAlignment = Enum.TextXAlignment.Center,
+			ZIndex = 31,
+			Parent = watermark,
+		})
+		self._watermark = watermark
+		self._watermarkLabel = watermarkLabel
+		watermark.Visible = self._watermarkEnabled
+
+		Port.Ready = true
+		Port.CurrentMenu = self
+		return self
+	end
+
+	-- Menu methods used by feature modules -----------------------------------
+	function Menu:View() return self end
+	function Menu:GetConfig() return self._config end
+	function Menu:GetPersistence() return self._persistence end
+	function Menu:GetStateData() return self._stateData end
+	function Menu:GetColorAnimation() return self._colorAnimation end
+
+	function Menu:SaveState()
+		local state, stateData = self._state, self._stateData
+		if state ~= nil and stateData ~= nil then
+			pcall(function() state:Save(stateData) end)
+		end
+	end
+
+	function Menu:SetVisible(visible)
+		self.Visible = visible ~= false
+		pcall(function() self.window:SetVisible(self.Visible) end)
+		if self._watermark then
+			self._watermark.Visible = self.Visible and self._watermarkEnabled
+		end
+		if type(self._onVisibleChange) == "function" then
+			pcall(self._onVisibleChange, self.Visible)
+		end
+	end
+
+	function Menu:IsVisible() return self.Visible end
+	function Menu:Toggle() self:SetVisible(not self.Visible) end
+	function Menu:Open() self:SetVisible(true) end
+	function Menu:Close() self:SetVisible(false) end
+
+	function Menu:SetTitle(title)
+		self.Title = title
+		pcall(function() self.window:SetTitle(title) end)
+	end
+
+	function Menu:Notify(text)
+		pcall(function() K.OahtwareUI:Notify(tostring(text)) end)
+	end
+
+	function Menu:SetWatermarkUsername(username)
+		self._watermarkUsername = tostring(username)
+		if self._watermarkLabel then
+			self._watermarkLabel.Text = "oahtware · " .. self._watermarkUsername
+		end
+		return self
+	end
+
+	function Menu:SetWatermarkEnabled(enabled)
+		self._watermarkEnabled = enabled ~= false
+		if self._watermark then
+			self._watermark.Visible = self._watermarkEnabled and self.Visible
+		end
+		if self._stateData ~= nil then
+			self._stateData.ShowWatermark = self._watermarkEnabled
+			self:SaveState()
+		end
+	end
+
+	function Menu:IsWatermarkEnabled() return self._watermarkEnabled end
+	function Menu:SetKeybindListEnabled() end
+	function Menu:IsKeybindListEnabled() return false end
+	function Menu:SetMenuPillHidden() end
+	function Menu:EnterMobileButtonDragMode() end
+	function Menu:RegisterMobileButton() return nil end
+	function Menu:AddKeybindHudEntry() return nil end
+	function Menu:RegisterSearchSection(name) self._searchSections[name] = true end
+	function Menu:InvalidateSearch() end
+	function Menu:SetActiveSearchBar() end
+	function Menu:CaptureKey() return nil end
+	function Menu:ShouldBlockKeybindCapture() return false end
+
+	function Menu:GetOverlayLayer()
+		if self._overlayLayer == nil then
+			local Util = K.OahtwareUI.Util
+			self._overlayLayer = Util.New("Frame", {
+				Name = "OahtwareOverlays",
+				Size = UDim2.new(1, 0, 1, 0),
+				BackgroundTransparency = 1,
+				ZIndex = 40,
+				Parent = self.ctx.main,
+			})
+		end
+		return self._overlayLayer
+	end
+
+	function Menu:RegisterOverlay(id, gui) self._overlays[id] = gui; return gui end
+	function Menu:UnregisterOverlay(id) self._overlays[id] = nil end
+	function Menu:ToggleOverlay(id)
+		local gui = self._overlays[id]
+		if gui and gui.Visible ~= nil then gui.Visible = not gui.Visible end
+	end
+	function Menu:SetOverlayOpen(id, open)
+		local gui = self._overlays[id]
+		if gui and gui.Visible ~= nil then gui.Visible = open ~= false end
+	end
+	function Menu:CloseOverlays() end
+	function Menu:CloseOverlayDescendants() end
+
+	function Menu:Tween(instance, properties, info)
+		pcall(function() TweenService:Create(instance, info, properties):Play() end)
+	end
+
+	function Menu:DragTweenInfo()
+		return TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	end
+
+	function Menu:FadeCanvasGroup(group, visible)
+		if group == nil then return end
+		pcall(function() group.Visible = visible ~= false end)
+	end
+
+	function Menu:SetAccent() end
+	function Menu:AttachTooltip() end
+	function Menu:OnPreRender() end
+	function Menu:MakeDraggable() end
+	function Menu:Dialog() return nil end
+
+	function Menu:AddTab(config)
+		return Tab.new(self, config, nil)
+	end
+
+	function Menu:AddSettingsTab()
+		local tab = self:AddTab({
+			Label = "Settings",
+			Description = "Menu preferences, config profiles and appearance.",
+		})
+		local stateData = self._stateData
+		local persistence = self._persistence
+
+		local function state(field, value)
+			if stateData == nil then return end
+			stateData[field] = value
+			self:SaveState()
+		end
+
+		local function try(call, ...)
+			local ok, result = pcall(call, ...)
+			if not ok then return nil, tostring(result) end
+			return result
+		end
+
+		local function report(result, action)
+			if type(result) ~= "table" then
+				self:Notify(action .. " failed")
+				return false
+			end
+			if result.Ok then
+				self:Notify(action .. " done")
+				return true
+			end
+			local detail = result.Error
+			if type(detail) == "table" then detail = detail.Detail end
+			self:Notify(string.format("%s failed: %s", action, tostring(detail or "unknown error")))
+			return false
+		end
+
+		local function configNames()
+			if persistence == nil then return {} end
+			local list = try(function() return persistence:AllConfigs() end)
+			if type(list) == "table" then return list end
+			return {}
+		end
+
+		-- general -------------------------------------------------------------
+		local general = tab:AddTab({ Label = "General" })
+		local grid = general:Grid({ Columns = 2 })
+		local menuSection = grid:AddSection({ Title = "Menu", Side = "left" })
+		local startup = grid:AddSection({ Title = "Startup", Side = "right" })
+
+		local keybind = menuSection:AddKeybind({
+			Label = "Menu Keybind",
+			Modes = { "Toggle" },
+			Default = { Key = self.Keybind, Mode = "Toggle" },
+		})
+		keybind:SetFeatureEnabled(true)
+		if self.Keybind ~= nil then
+			keybind:Set({ Key = self.Keybind, Mode = "Toggle" }, true)
+		end
+		keybind:OnChanged(function(value)
+			local key = value and value.Key
+			if not isEnumItem(key) then return end
+			self.Keybind = key
+			local serialized = keyToState(key)
+			if serialized ~= nil then state("Keybind", serialized) end
+		end)
+
+		menuSection:AddToggle({
+			Label = "Watermark",
+			Default = self._watermarkEnabled,
+			OnChanged = function(value) self:SetWatermarkEnabled(value) end,
+		})
+		menuSection:AddToggle({ Label = "Notifications", Config = { "Notifications", "Enabled" } })
+		menuSection:AddButton({
+			Label = "Unload Oahtware",
+			Confirm = true,
+			OnClick = function()
+				if type(self._onUnload) == "function" then pcall(self._onUnload) end
+				pcall(function() K.OahtwareUI:Unload() end)
+			end,
+		})
+
+		startup:AddToggle({
+			Label = "Silent Load",
+			Default = stateData ~= nil and stateData.SilentLoad == true,
+			OnChanged = function(value) state("SilentLoad", value == true) end,
+		})
+		local statusSection = grid:AddSection({ Title = "Status", Side = "right" })
+		statusSection:AddLabel({ Label = Port.Describe() })
+		local failures = Port.Report.Failures
+		if #failures == 0 then
+			statusSection:AddParagraph({ Text = "every feature module mounted" })
+		else
+			for index = 1, math.min(#failures, 10) do
+				local record = failures[index]
+				statusSection:AddParagraph({
+					Text = string.format("%s: %s", tostring(record.Where), tostring(record.Error)),
+				})
+			end
+			if #failures > 10 then
+				statusSection:AddParagraph({ Text = string.format("+ %d more (see console)", #failures - 10) })
+			end
+		end
+
+		-- profiles ------------------------------------------------------------
+		local profilesTab = tab:AddTab({ Label = "Profiles" })
+		local profilesGrid = profilesTab:Grid({ Columns = 2 })
+		local whole = profilesGrid:AddSection({ Title = "Whole-Menu Profiles", Side = "left" })
+		local transfer = profilesGrid:AddSection({ Title = "Transfer", Side = "right" })
+		local automation = profilesGrid:AddSection({ Title = "Automation", Side = "right" })
+
+		local nameBox = whole:AddTextBox({ Label = "Config Name", Placeholder = "my config" })
+		local list = whole:AddList({ Label = "Configs", Options = configNames(), Height = 140 })
+		local function refreshList()
+			list:SetOptions(configNames())
+		end
+
+		whole:AddButton({
+			Label = "Create Config",
+			OnClick = function()
+				local name = tostring(nameBox.Value or ""):gsub("%s+", "")
+				if name == "" or persistence == nil then return end
+				if report(try(function() return persistence:CreateDefault(name) end), "Creating config") then
+					refreshList()
+					list:Set(name)
+				end
+			end,
+		})
+		whole:AddButton({ Label = "Refresh List", OnClick = refreshList })
+		whole:AddButton({
+			Label = "Load Selected Config",
+			Confirm = true,
+			OnClick = function()
+				local name = list.Value
+				if type(name) ~= "string" or name == "" or persistence == nil then return end
+				report(try(function() return persistence:LoadFromFile(name) end), "Loading config")
+			end,
+		})
+		whole:AddButton({
+			Label = "Save to Selected Config",
+			Confirm = true,
+			OnClick = function()
+				local name = list.Value
+				if type(name) ~= "string" or name == "" or persistence == nil then return end
+				report(try(function() return persistence:SaveToFile(name) end), "Saving config")
+			end,
+		})
+		whole:AddButton({
+			Label = "Delete Selected Config",
+			Confirm = true,
+			OnClick = function()
+				local name = list.Value
+				if type(name) ~= "string" or name == "" or persistence == nil then return end
+				if report(try(function() return persistence:DeleteFile(name) end), "Deleting config") then
+					if stateData ~= nil then
+						if stateData.AutoSaveConfigName == name then stateData.AutoSaveConfigName = nil end
+						if stateData.AutoLoadConfigName == name then stateData.AutoLoadConfigName = nil end
+						self:SaveState()
+					end
+					refreshList()
+				end
+			end,
+		})
+
+		transfer:AddButton({
+			Label = "Export to Clipboard",
+			OnClick = function()
+				if persistence == nil then return end
+				local result = try(function() return persistence:ExportToJson() end)
+				if type(result) == "table" and result.Ok then
+					local fn = K.fn
+					local clipboard = nil
+					if type(fn) == "function" then
+						clipboard = fn("setclipboard") or fn("toclipboard")
+					end
+					if type(clipboard) == "function" then
+						pcall(clipboard, result.Value)
+						self:Notify("Copied your config to the clipboard")
+					else
+						self:Notify("Clipboard is not available")
+					end
+				else
+					report(result, "Exporting config")
+				end
+			end,
+		})
+		local importBox = transfer:AddTextBox({ Label = "Import (paste config)", Placeholder = "paste json" })
+		transfer:AddButton({
+			Label = "Import Config",
+			Confirm = true,
+			OnClick = function()
+				local value = importBox.Value
+				if type(value) ~= "string" or value == "" or persistence == nil then return end
+				report(try(function() return persistence:LoadFromJson(value) end), "Importing config")
+			end,
+		})
+
+		local autoSave = automation:AddToggle({ Label = "Auto Save" })
+		local autoSaveName = automation:AddDropdown({ Label = "Profile to Auto Save", Options = configNames() })
+		local autoLoad = automation:AddToggle({ Label = "Auto Load" })
+		local autoLoadName = automation:AddDropdown({ Label = "Profile to Auto Load", Options = configNames() })
+
+		local function syncAutomation()
+			if stateData == nil then return end
+			stateData.AutoSave = autoSave.Value == true
+			stateData.AutoLoad = autoLoad.Value == true
+			local saveName = autoSaveName.Value
+			stateData.AutoSaveConfigName = (type(saveName) == "string" and saveName ~= "") and saveName or nil
+			local loadName = autoLoadName.Value
+			stateData.AutoLoadConfigName = (type(loadName) == "string" and loadName ~= "") and loadName or nil
+			self:SaveState()
+		end
+		autoSave:OnChanged(syncAutomation)
+		autoLoad:OnChanged(syncAutomation)
+		autoSaveName:OnChanged(syncAutomation)
+		autoLoadName:OnChanged(syncAutomation)
+
+		if stateData ~= nil then
+			autoSave:Set(stateData.AutoSave == true, true)
+			autoLoad:Set(stateData.AutoLoad == true, true)
+			if stateData.AutoSaveConfigName ~= nil then autoSaveName:Set(stateData.AutoSaveConfigName, true) end
+			if stateData.AutoLoadConfigName ~= nil then
+				autoLoadName:Set(stateData.AutoLoadConfigName, true)
+				list:Set(stateData.AutoLoadConfigName, true)
+			end
+		end
+
+		-- persist changes on a short delay after any config edit
+		if persistence ~= nil and persistence.Changed ~= nil then
+			local pending = false
+			self._trove:Connect(persistence.Changed, function()
+				if pending then return end
+				pending = true
+				task.delay(0.75, function()
+					pending = false
+					if stateData == nil or stateData.AutoSave ~= true then return end
+					local target = stateData.AutoSaveConfigName
+					if type(target) ~= "string" then return end
+					pcall(persistence.SaveToFile, persistence, target)
+				end)
+			end)
+		end
+		if persistence ~= nil and persistence.Reloaded ~= nil then
+			self._trove:Connect(persistence.Reloaded, function()
+				refreshList()
+				autoSaveName:SetOptions(configNames())
+				autoLoadName:SetOptions(configNames())
+				if list._setOptions then pcall(list._setOptions, list, configNames()) end
+			end)
+		end
+
+		-- appearance ----------------------------------------------------------
+		local appearance = tab:AddTab({ Label = "Appearance" })
+		local appearanceGrid = appearance:Grid({ Columns = 2 })
+		local themeSection = appearanceGrid:AddSection({ Title = "Theme", Side = "left" })
+		themeSection:AddDropdown({
+			Label = "Theme",
+			Options = { "Dark", "Midnight", "Carbon", "Light" },
+			Default = K.OahtwareUI.ThemeName,
+			OnChanged = function(value)
+				if type(value) == "string" then pcall(function() K.OahtwareUI:SetTheme(value) end) end
+			end,
+		})
+		local aboutSection = appearanceGrid:AddSection({ Title = "About", Side = "right" })
+		aboutSection:AddLabel({ Label = "oahtware" })
+		aboutSection:AddParagraph({ Text = tostring(K.Build or "") })
+		aboutSection:AddLabel({ Label = Port.Describe() })
+
+		return tab, {
+			General = { Page = general, Grid = grid },
+			ConfigProfiles = { Page = profilesTab, Grid = profilesGrid },
+			Theme = { Page = appearance, Grid = appearanceGrid },
+		}
+	end
+
+	function Menu:Unload()
+		if type(self._onUnload) == "function" then pcall(self._onUnload) end
+		pcall(function() K.OahtwareUI:Unload() end)
+	end
+
+	Menu.Destroy = Menu.Unload
+
+	addFallback("menu", Menu, false)
+
+	--------------------------------------------------------------------------------
+	-- Chrome replacement: Oahtware's launcher/pill depended on the old renderer.
+	--------------------------------------------------------------------------------
+	Port.InstallChrome = function(menu)
+		if menu == nil then return end
+		-- Use the library's own floating launcher (drag, hover, press and keybind hint
+		-- are all native); we only give it oahtware's two-letter glyph.
+		local library = K.OahtwareUI
+		local ok, launcher = pcall(function()
+			return library:CreateButton({
+				Icon = "Toggle",
+				-- the bridge owns the keybind (it can be re-bound at runtime), so the
+				-- launcher just drives the menu instead of listening for the key itself
+				Window = { Toggle = function() menu:Toggle() end },
+				Raw = menu.window,
+				Size = 46,
+				Position = UDim2.new(0, 24, 0.5, -23),
+			})
+		end)
+		if not ok then
+			warn("[Oahtware/UI] launcher: " .. tostring(launcher))
+			return
+		end
+		if launcher == nil then
+			-- the library already ships its own floating toggle (it does on touch
+			-- devices); nothing to add and nothing wrong
+			return
+		end
+		menu._launcher = launcher
+		menu._pill = launcher.Button
+	end
+
+	Port.Describe = function()
+		local report = Port.Report
+		return string.format("tabs %d · sections %d · elements %d · failures %d",
+			report.Tabs, report.Sections, report.Elements, #report.Failures)
+	end
+end
+--=============================================================================
+-- Oahtware developer console: on-screen log, for phones without a console
+--=============================================================================
+--=============================================================================
+-- Oahtware developer console
+--
+-- Reads the log the capability guard collects: every print, every warn and the
+-- whole UI build report. Draws an on-screen panel so it can be read on a phone
+-- with no chat, no keyboard and no access to the desktop console.
+--=============================================================================
+K.OahtwareConsole = (function()
+	local UI = K.OahtwareUI
+	local Util = UI and UI.Util or {}
+	local Theme = UI and UI.Theme or {}
+
+	local log = _OahtwareLog
+	if log == nil then
+		log = { lines = {}, listeners = {}, limit = 400 }
+	end
+	log.listeners = log.listeners or {}
+
+	local API = {
+		Visible = false,
+		MaxShown = 400,
+	}
+
+	local COLORS = {
+		info = Theme.Text,
+		warn = Color3.fromRGB(255, 205, 120),
+		error = Color3.fromRGB(255, 130, 130),
+	}
+
+	local function colorFor(level)
+		local color = COLORS[level]
+		if typeof(color) == "Color3" then return color end
+		return Theme.Text
+	end
+
+	local function viewport()
+		local camera = workspace.CurrentCamera
+		return (camera and camera.ViewportSize) or Vector2.new(1280, 720)
+	end
+
+	-- Prefer the library's own ScreenGui (it survives respawns); if the menu has
+	-- not been built yet - or failed to build - fall back to a ScreenGui of our
+	-- own so the console is always reachable.
+	local ownGui = nil
+
+	local function holder()
+		local lib = K.OahtwareLib
+		local instance = lib and lib.Holder and lib.Holder.Instance
+		if instance ~= nil then return instance end
+
+		if ownGui ~= nil and ownGui.Parent ~= nil then return ownGui end
+
+		local players = game:GetService("Players")
+		local player = players and players.LocalPlayer
+		local playerGui = player and player:FindFirstChildOfClass("PlayerGui")
+		if playerGui == nil then return nil end
+
+		ownGui = Instance.new("ScreenGui")
+		ownGui.Name = "OahtwareConsole"
+		ownGui.ResetOnSpawn = false
+		ownGui.IgnoreGuiInset = true
+		ownGui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+		ownGui.Parent = playerGui
+		return ownGui
+	end
+
+	--------------------------------------------------------------------------------
+	-- Log access
+	--------------------------------------------------------------------------------
+	function API:Text()
+		local out = {}
+		for _, entry in ipairs(log.lines) do
+			table.insert(out, string.format("[%s] %s", tostring(entry.level), tostring(entry.text)))
+		end
+		return table.concat(out, "\n")
+	end
+
+	function API:Push(level, text)
+		local sink = log.record
+		if type(sink) == "function" then
+			sink(level, text)
+			return
+		end
+		table.insert(log.lines, { level = level, text = tostring(text) })
+		self:Append(log.lines[#log.lines])
+	end
+
+	function API:Clear()
+		for index = #log.lines, 1, -1 do
+			log.lines[index] = nil
+		end
+		self:Refresh()
+	end
+
+	--------------------------------------------------------------------------------
+	-- Rendering
+	--------------------------------------------------------------------------------
+	function API:Append(entry)
+		if not self.Visible or entry == nil or self.list == nil then return end
+		local row = Util.Label({
+			Text = tostring(entry.text),
+			TextSize = 12,
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			TextColor3 = colorFor(entry.level),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Size = UDim2.new(1, -8, 0, 0),
+			BackgroundTransparency = 1,
+			ZIndex = 402,
+			Parent = self.list,
+		})
+		self.rows = (self.rows or 0) + 1
+		while self.rows > self.MaxShown do
+			local oldest = self.list:GetChildren()[1]
+			local removed = false
+			for _, child in ipairs(self.list:GetChildren()) do
+				if child.ClassName == "TextLabel" then
+					oldest = child
+					removed = true
+					break
+				end
+			end
+			if not removed then break end
+			oldest:Destroy()
+			self.rows = self.rows - 1
+		end
+		self:ScrollToEnd()
+		self:UpdateFooter()
+	end
+
+	function API:ScrollToEnd()
+		if self.body == nil then return end
+		local canvas = self.body.AutomaticCanvasSize
+		self.body.AutomaticCanvasSize = canvas
+		task.defer(function()
+			if self.body == nil then return end
+			local height = self.body.AbsoluteCanvasSize and self.body.AbsoluteCanvasSize.Y or 0
+			if height <= 0 then
+				height = self.list and self.list.AbsoluteSize.Y or 0
+			end
+			if height > 0 then
+				self.body.CanvasPosition = Vector2.new(0, math.max(0, height - self.body.AbsoluteSize.Y))
+			end
+		end)
+	end
+
+	function API:UpdateFooter()
+		if self.footer == nil then return end
+		self.footer.Text = string.format("%d lines · drag the title bar to move", #log.lines)
+	end
+
+	function API:Refresh()
+		if self.list == nil then return end
+		for _, child in ipairs(self.list:GetChildren()) do
+			if child.ClassName == "TextLabel" then
+				child:Destroy()
+			end
+		end
+		self.rows = 0
+		local first = math.max(1, #log.lines - self.MaxShown + 1)
+		for index = first, #log.lines do
+			local entry = log.lines[index]
+			local row = Util.Label({
+				Text = tostring(entry.text),
+				TextSize = 12,
+				TextWrapped = true,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextYAlignment = Enum.TextYAlignment.Top,
+				TextColor3 = colorFor(entry.level),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				Size = UDim2.new(1, -8, 0, 0),
+				BackgroundTransparency = 1,
+				ZIndex = 402,
+				Parent = self.list,
+			})
+			self.rows = self.rows + 1
+		end
+		self:ScrollToEnd()
+		self:UpdateFooter()
+	end
+
+	--------------------------------------------------------------------------------
+	-- Panel
+	--------------------------------------------------------------------------------
+	function API:Show(visible)
+		visible = visible ~= false
+		self.Visible = visible
+		if self.panel ~= nil then
+			self.panel.Visible = visible
+		end
+		if visible then
+			self:Refresh()
+		end
+		return visible
+	end
+
+	function API:Toggle()
+		return self:Show(not self.Visible)
+	end
+
+	local function makeDraggable(frame, handle)
+		local dragging, dragged, origin, start = false, false, nil, nil
+
+		handle.InputBegan:Connect(function(input)
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1
+				and input.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
+			dragging = true
+			dragged = false
+			origin = frame.Position
+			start = input.Position
+		end)
+
+		handle.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
+			end
+		end)
+
+		local UserInputService = game:GetService("UserInputService")
+		UserInputService.InputChanged:Connect(function(input)
+			if not dragging then return end
+			if input.UserInputType ~= Enum.UserInputType.MouseMovement
+				and input.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
+			local delta = Vector2.new(input.Position.X - start.X, input.Position.Y - start.Y)
+			if math.abs(delta.X) > 2 or math.abs(delta.Y) > 2 then
+				dragged = true
+			end
+			frame.Position = UDim2.new(
+				origin.X.Scale,
+				math.floor(origin.X.Offset + delta.X),
+				origin.Y.Scale,
+				math.floor(origin.Y.Offset + delta.Y)
+			)
+		end)
+
+		return function() return dragged end
+	end
+
+	function API:Build(panelParent)
+		local parent = panelParent or holder()
+		if parent == nil then return false end
+		if self.toggle ~= nil then return true end
+
+		local screen = viewport()
+		local width = math.min(500, math.max(260, screen.X - 24))
+		local height = math.min(320, math.max(180, screen.Y - 80))
+
+		-- always-visible handle
+		local toggle = Util.New("TextButton", {
+			Name = "OahtwareConsoleToggle",
+			Size = UDim2.fromOffset(92, 28),
+			Position = UDim2.new(0, 12, 1, -46),
+			BackgroundColor3 = Theme.Panel,
+			BackgroundTransparency = 0.05,
+			AutoButtonColor = false,
+			Text = "Console",
+			TextColor3 = Theme.Text,
+			Font = Enum.Font.GothamMedium,
+			TextSize = 13,
+			ZIndex = 390,
+			Parent = parent,
+		})
+		Util.Round(toggle, 8)
+		Util.Stroke(toggle, Theme.Stroke, 1, 0.3)
+		self.toggle = toggle
+
+		local panel = Util.New("Frame", {
+			Name = "OahtwareConsole",
+			Size = UDim2.fromOffset(width, height),
+			Position = UDim2.new(0.5, -math.floor(width / 2), 0.5, -math.floor(height / 2)),
+			BackgroundColor3 = Theme.Window,
+			BackgroundTransparency = 0.02,
+			BorderSizePixel = 0,
+			Visible = false,
+			ZIndex = 400,
+			Parent = parent,
+		})
+		Util.Round(panel, 10)
+		Util.Stroke(panel, Theme.Stroke, 1, 0.2)
+		self.panel = panel
+
+		local header = Util.New("Frame", {
+			Name = "Header",
+			Size = UDim2.new(1, 0, 0, 30),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 401,
+			Parent = panel,
+		})
+		Util.Label({
+			Text = "oahtware · console",
+			TextSize = 13,
+			TextColor3 = Theme.Text,
+			Size = UDim2.new(1, -150, 0, 30),
+			Position = UDim2.new(0, 10, 0, 0),
+			ZIndex = 402,
+			Parent = header,
+		})
+
+		local function headerButton(text, x, action)
+			local button = Util.New("TextButton", {
+				Size = UDim2.fromOffset(44, 20),
+				Position = UDim2.new(1, x, 0, 5),
+				BackgroundColor3 = Theme.Field,
+				BackgroundTransparency = 0.1,
+				AutoButtonColor = false,
+				Text = text,
+				TextColor3 = Theme.Text,
+				Font = Enum.Font.GothamMedium,
+				TextSize = 12,
+				ZIndex = 402,
+				Parent = header,
+			})
+			Util.Round(button, 6)
+			button.MouseButton1Click:Connect(function()
+				local ok, err = pcall(action)
+				if not ok then
+					API:Push("error", tostring(err))
+				end
+			end)
+			return button
+		end
+
+		headerButton("copy", -144, function()
+			local text = API:Text()
+			local clipboard = nil
+			pcall(function() clipboard = setclipboard end)
+			if type(clipboard) ~= "function" then
+				API:Push("warn", "no clipboard in this executor - copy is unavailable")
+				return
+			end
+			clipboard(text)
+			API:Push("info", string.format("copied %d lines", #log.lines))
+		end)
+		headerButton("clear", -96, function()
+			API:Clear()
+		end)
+		headerButton("close", -48, function()
+			API:Show(false)
+		end)
+
+		local body = Util.New("ScrollingFrame", {
+			Name = "Body",
+			Size = UDim2.new(1, -16, 1, -66),
+			Position = UDim2.new(0, 8, 0, 34),
+			BackgroundColor3 = Theme.Panel,
+			BackgroundTransparency = 0.4,
+			BorderSizePixel = 0,
+			CanvasSize = UDim2.new(0, 0, 0, 0),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			ScrollingDirection = Enum.ScrollingDirection.Y,
+			ScrollBarThickness = 3,
+			ScrollBarImageColor3 = Theme.Accent,
+			ZIndex = 401,
+			Parent = panel,
+		})
+		Util.Round(body, 6)
+		Util.Pad(body, 4, 12, 4, 4)
+		self.body = body
+
+		local list = Util.New("Frame", {
+			Name = "List",
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 401,
+			Parent = body,
+		})
+		Util.Stack(list, 3)
+		self.list = list
+
+		local footer = Util.Label({
+			Text = "0 lines",
+			TextSize = 11,
+			TextColor3 = Theme.SubText,
+			Size = UDim2.new(1, -16, 0, 16),
+			Position = UDim2.new(0, 8, 1, -20),
+			ZIndex = 402,
+			Parent = panel,
+		})
+		self.footer = footer
+
+		makeDraggable(panel, header)
+
+		toggle.MouseButton1Click:Connect(function()
+			API:Toggle()
+		end)
+
+		log.listeners = log.listeners or {}
+		table.insert(log.listeners, function(level, text)
+			if API.Visible then
+				API:Append({ level = level, text = text })
+			end
+		end)
+
+		API:UpdateFooter()
+		return true
+	end
+
+	function API:Attach()
+		local ok, result = pcall(function() return API:Build() end)
+		if not ok then
+			return false
+		end
+		return result
+	end
+
+	return API
+end)()
+
+if K.OahtwareConsole then
+	pcall(function() K.OahtwareConsole:Attach() end)
+end
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -525,10 +12731,15 @@ K.AccountId = tostring(player.UserId)
 K.AccountDir = "oahtware/rivals/accounts/" .. K.AccountId
 local rawget, rawset = rawget, rawset
 function K.fn(name)
+if type(name) ~= "string" then return nil end
+if _OahtwareDenied[name] then return nil end
+local resolved = _OahtwareApi and _OahtwareApi[name]
+if type(resolved) == "function" then return resolved end
 local v
 pcall(function() v = getfenv(0)[name] end)
 if type(v) ~= "function" then pcall(function() v = getfenv()[name] end) end
-return type(v) == "function" and v or nil
+if type(v) == "function" and not _OahtwareDenied[name] then return v end
+return nil
 end
 -- One-time, non-destructive storage migration. The legacy folder is read-only.
 do
@@ -18798,12 +31009,8 @@ frameCount = frameCount + 1
 return true
 end
 local function rawSetter(inst)
-local meta
-pcall(function()
-if type(getrawmetatable) == "function" then
-meta = getrawmetatable(inst)
-end
-end)
+-- oahtware: getrawmetatable is not used by this build, so there is no meta
+local meta = nil
 if meta then
 local ok, newIndex = pcall(function() return rawget(meta, "__newindex") end)
 if ok and newIndex ~= nil then
@@ -20070,7 +32277,7 @@ local ok4, utility = pcall(function() return require(ReplicatedStorage.Modules.U
 if not (ok1 and ok2 and ok3 and ok4) then return false end
 arg._modules = { fighter = fighter, camcontrol = camcontrol, enums = enums, utility = utility }
 arg._localfighter = fighter.LocalFighter
-if not arg._hooked then
+if _OahtwareHooksEnabled and not arg._hooked then
 arg._hooked = true
 local oldupdate = camcontrol.Update
 arg._oldcamupdate = oldupdate
@@ -20525,7 +32732,7 @@ local ok4, utility = pcall(function() return require(ReplicatedStorage.Modules.U
 if not (ok1 and ok2 and ok3 and ok4) then return false end
 arg._modules = { fighter = fighter, camcontrol = camcontrol, enums = enums, utility = utility }
 arg._localfighter = fighter.LocalFighter
-if not arg._hooked then
+if _OahtwareHooksEnabled and not arg._hooked then
 arg._hooked = true
 local oldupdate = camcontrol.Update
 arg._oldcamupdate = oldupdate
@@ -20858,7 +33065,7 @@ local ok4, utility = pcall(function() return require(ReplicatedStorage.Modules.U
 if not (ok1 and ok2 and ok3 and ok4) then return false end
 arg._modules = { fighter = fighter, camcontrol = camcontrol, enums = enums, utility = utility }
 arg._localfighter = fighter.LocalFighter
-if not arg._hooked then
+if _OahtwareHooksEnabled and not arg._hooked then
 arg._hooked = true
 local oldupdate = camcontrol.Update
 arg._oldcamupdate = oldupdate
@@ -49617,7 +61824,7 @@ local v118 = tbl17.a()
 local v119 = tbl17.g()
 tbl17.gW()
 local function __skyFetch(url)
-local req = (syn and syn.request) or http_request or request
+local req = nil --[[oahtware: no outbound http_request in this build]]
 local function try(u)
 local ok, res = pcall(function() return game:HttpGet(u) end)
 if ok and type(res) == "string" and #res > 0 then return res end
@@ -55862,7 +68069,7 @@ left:AddButton({ Label = "Reset To Original Textures", OnClick = function()
 if resetAllTextures then resetAllTextures() else turnOff();pcall(function()tEnable:Set(false)end) end
 end })
 local function __skyFetch(url)
-local req = (syn and syn.request) or http_request or request
+local req = nil --[[oahtware: no outbound http_request in this build]]
 local function try(u)
 local ok, res = pcall(function() return game:HttpGet(u) end)
 if ok and type(res) == "string" and #res > 0 then return res end
@@ -56108,16 +68315,17 @@ do
 local function fn35()local I,W= tbl17 .bG(), tbl17 .aE(); tbl17 .hN();local N,P,a,e,c,E,p,T= tbl17 .h_(), tbl17 .ij(), tbl17 .ip(), tbl17 .n(), tbl17 .iw(), tbl17 .i_(), tbl17 .je(),cloneref(game:GetService("Players")).LocalPlayer;return function(l)
 if K.Env.KhForceMobileUi==true then W.ForceMobileLayout();end
 local function build()
-local t=W.Menu.new({Icon=K.LithiumLogo,Title="Oahtware | Rivals",Directory=K.AccountDir,Config=l.ReactiveStoreAdapter,ColorAnimation=l.ColorAnimation,Persistence=I,State=l.GeneralState,StateData=l.GeneralStateData,OnUnload=function()e:Destroy();end})
+local t=K.Port.Menu.new({Icon=K.LithiumLogo,Title="Oahtware | Rivals",Directory=K.AccountDir,Config=l.ReactiveStoreAdapter,ColorAnimation=l.ColorAnimation,Persistence=I,State=l.GeneralState,StateData=l.GeneralStateData,OnUnload=function()e:Destroy();end})
 e:Add(t)
 local ids=l.PlayerIdentities
 t:SetWatermarkUsername(ids:GetPresented(T))
 e:Connect(ids.IdentityChanged,function(who)if who==T then t:SetWatermarkUsername(ids:GetPresented(T));end;end)
-P(l,t);E(l,t);c(l,t);N(l,t);p(l,t);a(l,t);local settingsTab,settings=t:AddSettingsTab();t._oahtwareSettings=settings
+K.Port.Safe("automation",P,l,t);K.Port.Safe("combat",E,l,t);K.Port.Safe("cosmetics",c,l,t);K.Port.Safe("player",N,l,t);K.Port.Safe("visuals",p,l,t);K.Port.Safe("world",a,l,t);local settingsTab,settings=t:AddSettingsTab();t._oahtwareSettings=settings
 return t
 end
-local t=build()
-K.InstallMatrixChrome(t,t._oahtwareSettings)
+local okBuild,t=pcall(build)
+if not okBuild then warn("[Oahtware] menu build failed: "..tostring(t));return end
+K.Port.InstallChrome(t,t._oahtwareSettings)
 end;end
 tbl17.jf = function()
 local jf = tbl17.cache.jf
@@ -65197,14 +77405,8 @@ local function setupLYSkins()
 local MD3 = {}
 local LocalPlayer = player
 local function writeField(tbl, key, value)
-local frozen = type(isreadonly) == "function" and isreadonly(tbl)
-if frozen and type(setreadonly) == "function" then
-setreadonly(tbl, false)
-end
+-- oahtware: no setreadonly unfreeze, write straight into the table
 local ok = pcall(rawset, tbl, key, value)
-if frozen and type(setreadonly) == "function" then
-setreadonly(tbl, true)
-end
 return ok
 end
 local moduleCache = {}
@@ -66478,3 +78680,24 @@ if K.Env.Oahtware == K then K.Env.Oahtware = nil end
 end
 tbl17.j1()(boot)
 warn(string.format("[Load] startup finished: %.2fs (menu may still be filling in)", os.clock() - K.Env.__SNL_T0))
+if K.OahtwareUI and type(K.OahtwareUI.Describe) == "function" then
+for _, line in ipairs(K.OahtwareUI:Describe()) do
+warn("[Oahtware/UI] " .. line)
+end
+end
+if K.OahtwareConsole then
+pcall(function() K.OahtwareConsole:Attach() end)
+local failed = (K.Port and K.Port.Report and #K.Port.Report.Failures) or 0
+if failed > 0 then
+warn(string.format("[Oahtware] %d UI elements failed to build - tap Console (bottom left) to read the log", failed))
+end
+end
+if K.OahtwareUI and K.OahtwareUI.RowSummary then
+warn("[Oahtware/UI] " .. K.OahtwareUI:RowSummary())
+end
+if K.Port then
+warn("[Oahtware/UI] " .. K.Port.Describe())
+for _, failure in ipairs(K.Port.Report.Failures) do
+warn(string.format("[Oahtware/UI] %s: %s", tostring(failure.Where), tostring(failure.Error)))
+end
+end
